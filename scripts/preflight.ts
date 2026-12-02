@@ -28,7 +28,7 @@ async function main() {
     const emuInfo = await emu.getInfo();
     const pinned = resolveEmulatorPubkey(networks[network], env.EMULATOR_PUBKEY || undefined);
     check("emulator key == pin", emuInfo.signerPubkey === pinned, `live ${emuInfo.signerPubkey}, pinned ${pinned}`);
-    check("emulator version", true, `${(emuInfo as { version?: string }).version ?? "unknown"} (regtest-verified: v0.0.9-rc.1)`);
+    check("emulator version", true, `${(emuInfo as { version?: string }).version ?? "unknown"} (regtest pin: v0.0.10)`);
     check("emulator deprecated keys", true, JSON.stringify((emuInfo as { deprecatedSignerPubkeys?: string[] }).deprecatedSignerPubkeys ?? []));
 
     const tip = await fetch(`${env.ESPLORA_URL || urls.esplora}/blocks/tip/height`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.text(), (e) => `error ${e}`);
