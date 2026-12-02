@@ -2,14 +2,16 @@
 
 Checked on 2026-10-07. "Tested on pins" means an executed regtest e2e test against exactly the pins below
 (`docs/evidence/e2e-regtest.txt`). "Mutinynet" means a read-only check against the public endpoints
-(`docs/evidence/mutinynet-preflight.txt`); no transaction was sent to Mutinynet.
+(`docs/evidence/mutinynet-preflight.txt`); no transaction was sent to Mutinynet. The arkd pins moved to v0.9.27 on
+2026-12-02, after these regtest runs.
 
 ## Pins
 
 | Component | Pin | Where |
 |---|---|---|
-| arkd | `ghcr.io/arkade-os/arkd:v0.9.16@sha256:f723e26a…90b5` | `infra/regtest/stack.env` |
-| arkd-wallet | `ghcr.io/arkade-os/arkd-wallet:v0.9.16@sha256:9c409211…edd2` | `infra/regtest/stack.env` |
+| arkd | `ghcr.io/arkade-os/arkd:v0.9.27@sha256:34ffd4d7…3a13` | `infra/regtest/stack.env` |
+| arkd-wallet | `ghcr.io/arkade-os/arkd-wallet:v0.9.27@sha256:f1f674cc…5f51` | `infra/regtest/stack.env` |
+| arkd-signer | `ghcr.io/arkade-os/arkd-signer:v0.9.27@sha256:d6d1e008…c185` | `infra/regtest/stack.env` |
 | Arkade emulator | `ghcr.io/arkade-os/emulator:v0.0.9-rc.1@sha256:56fe9e50…2444` (same version as Mutinynet on 2026-10-07) | `infra/regtest/stack.env` |
 | arkade-regtest | submodule `regtest/` @ `8afc1eb` | `.gitmodules` |
 | TypeScript SDK | `@arkade-os/sdk` 0.4.78 (exact) | `package.json`, `pnpm-lock.yaml` |
