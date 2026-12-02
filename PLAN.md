@@ -5,7 +5,7 @@ Status legend: TODO / WIP / DONE / BLOCKED / UNSUPPORTED / NOT RUN.
 
 ## A. Recon, compatibility, trust decisions, vertical slice
 - A1 Clone + pin sources (emulator, compiler, ts-sdk, intent-solver, banco, arkade-regtest, arkd) — DONE
-- A2 Isolated regtest stack (apm-regtest, ports 37xxx, emulator v0.0.9-rc.1) — DONE
+- A2 Isolated regtest stack (apm-regtest, ports 37xxx, emulator v0.0.10) — DONE
 - A3 Compiler -> artifact -> programFromArtifact -> SDK -> emulator -> arkd spike — DONE (spike-pipeline.test.ts)
 - A4 Capability matrix — DONE (docs/compatibility.md)
 - A5 Protocol spec with numeric lifecycle — DONE (docs/protocol.md)
