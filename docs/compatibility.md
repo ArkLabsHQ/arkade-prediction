@@ -35,7 +35,7 @@ new scripts: the server refuses to start when a pin or the stored volume identit
 | Offboard of BTC VTXOs (collaborative) | yes | yes | NOT RUN | withdrawal.test.ts |
 | Unilateral exit of BTC VTXOs (pre-signed package, P2A CPFP) | yes | yes | NOT RUN | withdrawal.test.ts |
 | Unilateral exit carrying assets | — | carrier sats only | — | UNSUPPORTED upstream: SDK README "Unilateral exit handles BTC value only" |
-| Unilateral exit of pooled vault collateral | — | — | — | UNSUPPORTED by design: NUMS exit leaf (DECISIONS 11) |
+| Exit of pooled vault collateral without the operator | — | — | — | UNSUPPORTED by design: vaults have no exit path (DECISIONS 11) |
 | Emulator L1 covenant (`SubmitOnchainTx`) | no | no | — | available upstream, untested; candidate vault exit path |
 | Nonzero intent fees during renewal | no | no | fees are zero (preflight) | needs a keeper fee input |
 | Polymarket CTF v1 binary import + finalized-payout verification | yes | live run (opt-in) | n/a (Polygon) | polymarket-live.test.ts, `docs/research/evidence/polymarket/` |

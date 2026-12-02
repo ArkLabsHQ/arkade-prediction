@@ -14,7 +14,7 @@ Status legend: TODO / WIP / DONE / BLOCKED / UNSUPPORTED / NOT RUN.
 - B1 market_vault.ark / resolved_vault.ark: mint, merge, resolve, timeout, redeem, renew; two-tx genesis — DONE
 - B2 Exact payout math (bigint) + property tests — DONE (test/unit/core.test.ts)
 - B3 Adversarial e2e: over-release, mint without collateral, wrong vector, early attestation — DONE
-- B4 Unilateral exit of claims with economic value — UNSUPPORTED (BTC-only exits upstream; vault has NUMS exit)
+- B4 Unilateral exit of claims with economic value — UNSUPPORTED (BTC-only exits upstream; vaults have no exit path)
 
 ## C. Sources + oracle
 - C1 Polymarket discovery adapter + eligibility + persistence — DONE
