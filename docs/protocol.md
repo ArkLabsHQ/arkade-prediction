@@ -41,14 +41,16 @@ All covenant leaves are `[arkd signer, emulator key tweaked by the covenant]`; B
 | `resolveYes/No/Invalid(evidence, sigs[3])` | arkd + emulator, after `checkTime(closeAt)` and at least `threshold` valid attestor signatures over the bound message (one slot per attestor key; empty = absent) | out0 = the precommitted ResolvedVault script, same value, CTRL kept | none; vector fixed from now on |
 | `timeout()` | arkd + emulator after `checkTime(timeoutAt)` (if set) | out0 = ResolvedVault(INVALID), same value | none |
 | `renew()` | emulator only on an intent proof (`tx.version == 2`) | paired intent output keeps script, value, assets (OP_TUNNEL 7) | none (YES/NO delta forced 0) |
-| `unilateral` | CSV + BIP341 NUMS key — **nobody** | — | exists only because arkd refuses intents for scripts with no exit leaf |
 
 ### ResolvedVault(vector) — `contracts/src/resolved_vault.ark`
 | Leaf | Who | Allowed | Effect |
 |---|---|---|---|
 | `redeem(y, n)` | arkd + emulator | out0 = same script, value − floor((y·n₀ + n·n₁)·unit / D), CTRL kept | burns y YES + n NO |
 | `renew()` | intent only | tunnel | none |
-| `unilateral` | NUMS — nobody | — | — |
+
+No vault contract has an exit path. arkd v0.9.27 and later accept such an output in a batch registration
+request and as a boarding input, so the keeper renews vaults through `renew()`. Vault collateral exits only with
+the operator.
 
 ### SellOffer / BuyOffer — `contracts/src/{sell,buy}_offer.ark`
 | Leaf | Who | Allowed | Effect |

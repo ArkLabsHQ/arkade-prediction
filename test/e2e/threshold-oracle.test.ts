@@ -4,7 +4,7 @@ import { hex } from "@scure/base";
 import { execute, resolveMarket, type Ctx } from "../../src/core/actions.js";
 import { assetScriptArgs } from "../../src/core/assets.js";
 import { attestationMessage, evidenceDigest, signAttestation } from "../../src/core/attestation.js";
-import { NUMS_KEY, PROGRAMS, resolvedVault, type ArkadeClient, type VaultTerms } from "../../src/core/market.js";
+import { PROGRAMS, resolvedVault, type ArkadeClient, type VaultTerms } from "../../src/core/market.js";
 import { BINARY_VECTORS } from "../../src/core/payout.js";
 import type { CertificateJson, MarketJson } from "../../src/shared/api.js";
 import { connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, waitFor } from "./env.js";
@@ -44,7 +44,6 @@ function uncheckedContracts(ark: ArkadeClient, terms: VaultTerms) {
         "oracles.0": terms.oracleKeys[0]!, "oracles.1": terms.oracleKeys[1]!, "oracles.2": terms.oracleKeys[2]!, threshold: BigInt(terms.oracleThreshold),
         binding: terms.binding, closeAt: terms.closeAt, timeoutAt: terms.timeoutAt,
         resolvedYes: resolved.yes.pkScript.slice(2), resolvedNo: resolved.no.pkScript.slice(2), resolvedInvalid: resolved.invalid.pkScript.slice(2),
-        noExitKey: NUMS_KEY, exit: terms.exitDelaySeconds,
     });
     return { vault, resolved };
 }

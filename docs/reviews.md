@@ -6,8 +6,8 @@ written test-first where a unit harness could reproduce the defect.
 
 ## Collateral covenants (`market_vault`, `resolved_vault`, `claim_box`)
 
-No critical or high findings. Mint/merge integrity, one-shot resolution, redemption rounding, renewal tunnels,
-the NUMS exit leaf and the genesis audit were traced through the compiled asm and upstream emulator/arkd code.
+No critical or high findings. Mint/merge integrity, one-shot resolution, redemption rounding, renewal tunnels
+and the genesis audit were traced through the compiled asm and upstream emulator/arkd code.
 
 | Finding | Severity | Disposition | Evidence |
 |---|---|---|---|

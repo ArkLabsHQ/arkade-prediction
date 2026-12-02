@@ -5,7 +5,7 @@ Status legend: TODO / WIP / DONE / BLOCKED / UNSUPPORTED / NOT RUN.
 
 ## A. Recon, compatibility, trust decisions, vertical slice
 - A1 Clone + pin sources (emulator, compiler, ts-sdk, intent-solver, banco, arkade-regtest, arkd) — DONE
-- A2 Isolated regtest stack (apm-regtest, ports 37xxx, emulator v0.0.9-rc.1) — DONE
+- A2 Isolated regtest stack (apm-regtest, ports 37xxx, emulator v0.0.10) — DONE
 - A3 Compiler -> artifact -> programFromArtifact -> SDK -> emulator -> arkd spike — DONE (spike-pipeline.test.ts)
 - A4 Capability matrix — DONE (docs/compatibility.md)
 - A5 Protocol spec with numeric lifecycle — DONE (docs/protocol.md)
@@ -14,7 +14,7 @@ Status legend: TODO / WIP / DONE / BLOCKED / UNSUPPORTED / NOT RUN.
 - B1 market_vault.ark / resolved_vault.ark: mint, merge, resolve, timeout, redeem, renew; two-tx genesis — DONE
 - B2 Exact payout math (bigint) + property tests — DONE (test/unit/core.test.ts)
 - B3 Adversarial e2e: over-release, mint without collateral, wrong vector, early attestation — DONE
-- B4 Unilateral exit of claims with economic value — UNSUPPORTED (BTC-only exits upstream; vault has NUMS exit)
+- B4 Unilateral exit of claims with economic value — UNSUPPORTED (BTC-only exits upstream; vaults have no exit path)
 
 ## C. Sources + oracle
 - C1 Polymarket discovery adapter + eligibility + persistence — DONE
