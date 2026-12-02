@@ -12,11 +12,11 @@ Checked on 2026-10-07. "Tested on pins" means an executed regtest e2e test again
 | arkd | `ghcr.io/arkade-os/arkd:v0.9.27@sha256:34ffd4d7…3a13` | `infra/regtest/stack.env` |
 | arkd-wallet | `ghcr.io/arkade-os/arkd-wallet:v0.9.27@sha256:f1f674cc…5f51` | `infra/regtest/stack.env` |
 | arkd-signer | `ghcr.io/arkade-os/arkd-signer:v0.9.27@sha256:d6d1e008…c185` | `infra/regtest/stack.env` |
-| Arkade emulator | `ghcr.io/arkade-os/emulator:v0.0.9-rc.1@sha256:56fe9e50…2444` (same version as Mutinynet on 2026-10-07) | `infra/regtest/stack.env` |
-| arkade-regtest | submodule `regtest/` @ `8afc1eb` | `.gitmodules` |
+| Arkade emulator | `ghcr.io/arkade-os/emulator:v0.0.10@sha256:9b5249b7…8728` (same version as Mutinynet on 2026-12-02) | `infra/regtest/stack.env` |
+| arkade-regtest | submodule `regtest/` @ `282ad98` | `.gitmodules` |
 | TypeScript SDK | `@arkade-os/sdk` 0.4.78 (exact) | `package.json`, `pnpm-lock.yaml` |
 | Compiler | `arkadec` from arkade-os/compiler @ `e9703e7` (no stable release exists) | `contracts/build.mjs` |
-| Contract artifacts | fingerprints `marketVault sha256:fc778b17…`, `resolvedVault sha256:4d6bd198…` | `contracts/artifacts/*.json` |
+| Contract artifacts | fingerprints `marketVault sha256:45ee1b65…`, `resolvedVault sha256:39974bdd…` | `contracts/artifacts/*.json` |
 | Runtime | `node:24.16.0-bookworm-slim@sha256:2c87ef9b…a203` | `Dockerfile` |
 | Mutinynet operator | signer `03301078…127a`, emulator `03f823b9…889a`, exit delay 2048 s, zero intent fees | `.env.mutinynet.example` |
 
