@@ -11,7 +11,7 @@ Updated: 2026-10-08 (session 1). Branch `main`, local commits only (nothing push
 
 ## Environment
 - Isolated regtest stack `apm-regtest` (prefix `apm-`, ports 37xxx) from `infra/regtest/stack.env`:
-  arkd v0.9.16 :37070, emulator v0.0.9-rc.1 :37073, Esplora :37000/api. Never run `clean --prune`.
+  arkd v0.9.27 :37070, emulator v0.0.10 :37073, Esplora :37000/api. Never run `clean --prune`.
 - App + attestor containers from `node scripts/regtest.mjs up` on :37400.
 - arkadec built from arkade-os/compiler@e9703e7 at `C:\Git\_apm-src\compiler\target\release\arkadec.exe`;
   `ARKADEC=<path> node contracts/build.mjs --check` passes (artifacts match sources).

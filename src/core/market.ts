@@ -30,9 +30,6 @@ const needsAnyKey = (keys: (Uint8Array | string)[]) => keys.some((k) => (typeof 
 export const templateFor = (keys: (Uint8Array | string)[]) =>
     needsAnyKey(keys) ? { ...TEMPLATE, marketVault: marketVaultAnyKeyArtifact.fingerprint } : TEMPLATE;
 
-/** BIP341 NUMS point H: no known discrete log, so a leaf locked to it can never be signed. */
-export const NUMS_KEY = hex.decode("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0");
-
 export interface MarketAssets {
     ctrl: string;
     yes: string;
@@ -77,7 +74,7 @@ export interface VaultTerms {
     binding: Uint8Array;
     closeAt: bigint;
     timeoutAt: bigint;
-    /** CSV (seconds, multiple of 512, >= the operator's unilateral exit delay) of the unspendable exit leaf. */
+    /** CSV (seconds, multiple of 512, >= the operator's exit delay) of the claim box's exit path. */
     exitDelaySeconds: bigint;
 }
 
@@ -130,8 +127,6 @@ export function resolvedVault(ark: ArkadeClient, terms: VaultTerms, outcome: Bin
         nYes: v.numerators[0],
         nNo: v.numerators[1],
         denom: v.denominator,
-        noExitKey: NUMS_KEY,
-        exit: terms.exitDelaySeconds,
     });
 }
 
@@ -161,8 +156,6 @@ function priceContracts(ark: ArkadeClient, terms: VaultTerms, p: PriceTerms) {
         resolvedYes: resolved.yes.pkScript.slice(2),
         resolvedNo: resolved.no.pkScript.slice(2),
         resolvedInvalid: resolved.invalid.pkScript.slice(2),
-        noExitKey: NUMS_KEY,
-        exit: terms.exitDelaySeconds,
     });
     return { vault, resolved };
 }
@@ -176,7 +169,6 @@ function pythContracts(ark: ArkadeClient, terms: VaultTerms, p: PythTerms) {
         ...assetArgs(terms.assets), unit: terms.unitSats, capValue: terms.capSats, feedId: BigInt(p.feedId), signer: p.signer,
         startTsUs: p.startTsUs, endTsUs: p.endTsUs, closeAt: terms.closeAt, timeoutAt: terms.timeoutAt,
         resolvedYes: resolved.yes.pkScript.slice(2), resolvedNo: resolved.no.pkScript.slice(2), resolvedInvalid: resolved.invalid.pkScript.slice(2),
-        noExitKey: NUMS_KEY, exit: terms.exitDelaySeconds,
     });
     return { vault, resolved };
 }
@@ -207,8 +199,6 @@ export function marketContracts(ark: ArkadeClient, terms: VaultTerms) {
         resolvedYes: resolved.yes.pkScript.slice(2),
         resolvedNo: resolved.no.pkScript.slice(2),
         resolvedInvalid: resolved.invalid.pkScript.slice(2),
-        noExitKey: NUMS_KEY,
-        exit: terms.exitDelaySeconds,
     });
     return { vault, resolved };
 }

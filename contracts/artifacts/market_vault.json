@@ -65,14 +65,6 @@
     {
       "name": "resolvedInvalid",
       "type": "bytes32"
-    },
-    {
-      "name": "noExitKey",
-      "type": "pubkey"
-    },
-    {
-      "name": "exit",
-      "type": "int"
     }
   ],
   "functions": [
@@ -1606,34 +1598,12 @@
           ]
         }
       ]
-    },
-    {
-      "name": "unilateral",
-      "leaves": [
-        {
-          "name": "unilateral",
-          "witness": [
-            {
-              "name": "noExitSig",
-              "type": "signature",
-              "encoding": "schnorr-64"
-            }
-          ],
-          "asm": [
-            "<exit>",
-            "OP_CHECKSEQUENCEVERIFY",
-            "OP_DROP",
-            "<noExitKey>",
-            "OP_CHECKSIG"
-          ]
-        }
-      ]
     }
   ],
   "source": {
     "entry": "market_vault.ark",
     "files": {
-      "market_vault.ark": "pragma arkade ^0.1.0;\n\n// Collateral of an open binary market. Holds the control asset (CTRL) that authorizes YES/NO\n// reissuance, so every path pins the YES/NO deltas: spending CTRL alone would allow minting.\ncontract MarketVault(\n  bytes32 ctrlTxid, int ctrlGidx,\n  bytes32 yesTxid, int yesGidx,\n  bytes32 noTxid, int noGidx,\n  int unit,\n  int capValue,\n  // Attestor keys and quorum; a single-attestor market repeats one key with threshold 1.\n  pubkey[3] oracles,\n  int threshold,\n  bytes32 binding,\n  int closeAt,\n  int timeoutAt,\n  bytes32 resolvedYes,\n  bytes32 resolvedNo,\n  bytes32 resolvedInvalid,\n  // BIP341 NUMS point: arkd needs an exit leaf to admit the vault to batches; nobody can sign it.\n  pubkey noExitKey,\n  int exit\n) {\n  private function sets(int yesDelta, int noDelta) {\n    require(tx.assetGroups.has(yesTxid, yesGidx) || yesDelta == 0, \"yes group\");\n    require(!tx.assetGroups.has(yesTxid, yesGidx) || tx.assetGroups.find(yesTxid, yesGidx).delta == yesDelta, \"yes delta\");\n    require(tx.assetGroups.has(noTxid, noGidx) || noDelta == 0, \"no group\");\n    require(!tx.assetGroups.has(noTxid, noGidx) || tx.assetGroups.find(noTxid, noGidx).delta == noDelta, \"no delta\");\n  }\n\n  // An absent attestor passes an empty signature (counts 0); a wrong signature fails the script.\n  // Slots are counted, so a quorum above one needs distinct keys or one signer could fill two slots.\n  private function attested(bytes32 message, signature[3] oracleSigs) {\n    require(threshold == 1 || (oracles[0] != oracles[1] && oracles[0] != oracles[2] && oracles[1] != oracles[2]), \"attestor set\");\n    int valid = 0;\n    for (i, sig) in oracleSigs {\n      if (checkSigFromStack(sig, oracles[i], message)) {\n        valid = valid + 1;\n      }\n    }\n    require(valid >= threshold, \"attestation\");\n  }\n\n  private function keepsCtrl() {\n    require(tx.outputs[0].witnessVersion == 1, \"vault version\");\n    require(tx.outputs[0].assets.lookup(ctrlTxid, ctrlGidx) == 1, \"ctrl\");\n    require(tx.outputs[0].assets.length == 1, \"vault assets\");\n  }\n\n  // Locks n * unit sats and mints n YES + n NO.\n  function mint(int n) {\n    require(n > 0, \"n\");\n    sets(n, n);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == tx.input.current.scriptPubKey, \"vault moved\");\n    require(tx.outputs[0].value == tx.input.current.value + n * unit, \"collateral\");\n    require(tx.outputs[0].value <= capValue, \"cap\");\n  }\n\n  // Burns n YES + n NO and releases n * unit sats.\n  function merge(int n) {\n    require(n > 0, \"n\");\n    sets(0 - n, 0 - n);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == tx.input.current.scriptPubKey, \"vault moved\");\n    require(tx.outputs[0].value == tx.input.current.value - n * unit, \"collateral\");\n  }\n\n  // One-shot transition to the ResolvedVault committed for the attested vector.\n  function resolveYes(bytes32 evidence, signature[3] oracleSigs) {\n    require(checkTime(closeAt), \"too early\");\n    bytes32 message = sha256(\"APM/attest/v1\" + binding + evidence + num2bin(1, 8) + num2bin(0, 8) + num2bin(1, 8));\n    attested(message, oracleSigs);\n    sets(0, 0);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == resolvedYes, \"target\");\n    require(tx.outputs[0].value == tx.input.current.value, \"value\");\n  }\n\n  function resolveNo(bytes32 evidence, signature[3] oracleSigs) {\n    require(checkTime(closeAt), \"too early\");\n    bytes32 message = sha256(\"APM/attest/v1\" + binding + evidence + num2bin(0, 8) + num2bin(1, 8) + num2bin(1, 8));\n    attested(message, oracleSigs);\n    sets(0, 0);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == resolvedNo, \"target\");\n    require(tx.outputs[0].value == tx.input.current.value, \"value\");\n  }\n\n  function resolveInvalid(bytes32 evidence, signature[3] oracleSigs) {\n    require(checkTime(closeAt), \"too early\");\n    bytes32 message = sha256(\"APM/attest/v1\" + binding + evidence + num2bin(1, 8) + num2bin(1, 8) + num2bin(2, 8));\n    attested(message, oracleSigs);\n    sets(0, 0);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == resolvedInvalid, \"target\");\n    require(tx.outputs[0].value == tx.input.current.value, \"value\");\n  }\n\n  // Precommitted fallback when no attestation arrives: split collateral 50/50 per complete set.\n  function timeout() {\n    require(timeoutAt > 0 && checkTime(timeoutAt), \"not timed out\");\n    sets(0, 0);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == resolvedInvalid, \"target\");\n    require(tx.outputs[0].value == tx.input.current.value, \"value\");\n  }\n\n  function renew() {\n    require(tx.version == 2, \"intent only\");\n    sets(0, 0);\n    require(this.tunnel(this.activeInputIndex - 1), \"tunnel\");\n  }\n\n  function unilateral(signature noExitSig) tapscript {\n    require(older(exit));\n    require(checkSig(noExitSig, noExitKey));\n  }\n}\n"
+      "market_vault.ark": "pragma arkade ^0.1.0;\n\n// Collateral of an open binary market. Holds the control asset (CTRL) that authorizes YES/NO\n// reissuance, so every path pins the YES/NO deltas: spending CTRL alone would allow minting.\ncontract MarketVault(\n  bytes32 ctrlTxid, int ctrlGidx,\n  bytes32 yesTxid, int yesGidx,\n  bytes32 noTxid, int noGidx,\n  int unit,\n  int capValue,\n  // Attestor keys and quorum; a single-attestor market repeats one key with threshold 1.\n  pubkey[3] oracles,\n  int threshold,\n  bytes32 binding,\n  int closeAt,\n  int timeoutAt,\n  bytes32 resolvedYes,\n  bytes32 resolvedNo,\n  bytes32 resolvedInvalid\n) {\n  private function sets(int yesDelta, int noDelta) {\n    require(tx.assetGroups.has(yesTxid, yesGidx) || yesDelta == 0, \"yes group\");\n    require(!tx.assetGroups.has(yesTxid, yesGidx) || tx.assetGroups.find(yesTxid, yesGidx).delta == yesDelta, \"yes delta\");\n    require(tx.assetGroups.has(noTxid, noGidx) || noDelta == 0, \"no group\");\n    require(!tx.assetGroups.has(noTxid, noGidx) || tx.assetGroups.find(noTxid, noGidx).delta == noDelta, \"no delta\");\n  }\n\n  // An absent attestor passes an empty signature (counts 0); a wrong signature fails the script.\n  // Slots are counted, so a quorum above one needs distinct keys or one signer could fill two slots.\n  private function attested(bytes32 message, signature[3] oracleSigs) {\n    require(threshold == 1 || (oracles[0] != oracles[1] && oracles[0] != oracles[2] && oracles[1] != oracles[2]), \"attestor set\");\n    int valid = 0;\n    for (i, sig) in oracleSigs {\n      if (checkSigFromStack(sig, oracles[i], message)) {\n        valid = valid + 1;\n      }\n    }\n    require(valid >= threshold, \"attestation\");\n  }\n\n  private function keepsCtrl() {\n    require(tx.outputs[0].witnessVersion == 1, \"vault version\");\n    require(tx.outputs[0].assets.lookup(ctrlTxid, ctrlGidx) == 1, \"ctrl\");\n    require(tx.outputs[0].assets.length == 1, \"vault assets\");\n  }\n\n  // Locks n * unit sats and mints n YES + n NO.\n  function mint(int n) {\n    require(n > 0, \"n\");\n    sets(n, n);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == tx.input.current.scriptPubKey, \"vault moved\");\n    require(tx.outputs[0].value == tx.input.current.value + n * unit, \"collateral\");\n    require(tx.outputs[0].value <= capValue, \"cap\");\n  }\n\n  // Burns n YES + n NO and releases n * unit sats.\n  function merge(int n) {\n    require(n > 0, \"n\");\n    sets(0 - n, 0 - n);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == tx.input.current.scriptPubKey, \"vault moved\");\n    require(tx.outputs[0].value == tx.input.current.value - n * unit, \"collateral\");\n  }\n\n  // One-shot transition to the ResolvedVault committed for the attested vector.\n  function resolveYes(bytes32 evidence, signature[3] oracleSigs) {\n    require(checkTime(closeAt), \"too early\");\n    bytes32 message = sha256(\"APM/attest/v1\" + binding + evidence + num2bin(1, 8) + num2bin(0, 8) + num2bin(1, 8));\n    attested(message, oracleSigs);\n    sets(0, 0);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == resolvedYes, \"target\");\n    require(tx.outputs[0].value == tx.input.current.value, \"value\");\n  }\n\n  function resolveNo(bytes32 evidence, signature[3] oracleSigs) {\n    require(checkTime(closeAt), \"too early\");\n    bytes32 message = sha256(\"APM/attest/v1\" + binding + evidence + num2bin(0, 8) + num2bin(1, 8) + num2bin(1, 8));\n    attested(message, oracleSigs);\n    sets(0, 0);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == resolvedNo, \"target\");\n    require(tx.outputs[0].value == tx.input.current.value, \"value\");\n  }\n\n  function resolveInvalid(bytes32 evidence, signature[3] oracleSigs) {\n    require(checkTime(closeAt), \"too early\");\n    bytes32 message = sha256(\"APM/attest/v1\" + binding + evidence + num2bin(1, 8) + num2bin(1, 8) + num2bin(2, 8));\n    attested(message, oracleSigs);\n    sets(0, 0);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == resolvedInvalid, \"target\");\n    require(tx.outputs[0].value == tx.input.current.value, \"value\");\n  }\n\n  // Precommitted fallback when no attestation arrives: split collateral 50/50 per complete set.\n  function timeout() {\n    require(timeoutAt > 0 && checkTime(timeoutAt), \"not timed out\");\n    sets(0, 0);\n    keepsCtrl();\n    require(tx.outputs[0].scriptPubKey == resolvedInvalid, \"target\");\n    require(tx.outputs[0].value == tx.input.current.value, \"value\");\n  }\n\n  function renew() {\n    require(tx.version == 2, \"intent only\");\n    sets(0, 0);\n    require(this.tunnel(this.activeInputIndex - 1), \"tunnel\");\n  }\n}\n"
     }
   },
   "compiler": {
@@ -1643,6 +1613,6 @@
       "optimize": true
     }
   },
-  "updatedAt": "2026-10-08T08:12:34.524857700+00:00",
-  "fingerprint": "sha256:fc778b173b9531fe65e4ecffd29fa2212f89824ba52fe14c640a4f88e6c9f152"
+  "updatedAt": "2026-12-02T02:07:36.541515295+00:00",
+  "fingerprint": "sha256:45ee1b653feed46d24d3a4dd8c3805c9d38b6bab836cf0804b6f027588f9e2bb"
 }

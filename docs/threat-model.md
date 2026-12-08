@@ -36,9 +36,10 @@ The server holds no user keys and cannot sign covenant spends, but it is not pow
 
 ## 2. Spending authority over pooled collateral
 
-No single key can withdraw vault collateral. The vault's only non-covenant leaf is a CSV leaf locked to the BIP341
-NUMS point, which exists because arkd v0.9.16 refuses intents (renewal) for scripts without an exit leaf. The market
-creator, the LP and the server operator have no leaf over the vault at all.
+No single key can withdraw vault collateral. The vault has no exit path: every function needs the emulator to run
+its covenant and arkd to co-sign. arkd v0.9.27 and later accept such an output in a batch registration request and
+as a boarding input, so the keeper renews it through batch swaps. The market creator, the LP and the server
+operator hold no key that spends the vault.
 
 ## 3. Failure scenarios (who keeps what)
 
@@ -51,7 +52,7 @@ creator, the LP and the server operator have no leaf over the vault at all.
 | Source oracle corrupted (wrong final payout on Polygon) | — | mirrored claims pay the corrupted vector; the attestor cannot repair it | paid out per that vector | — |
 | Attestor key compromised / equivocates | — | attacker can pick YES/NO/INVALID for markets bound to that key; **cannot** make a vault pay two vectors (one-shot resolution) | paid per the first resolution submitted | — |
 | Emulator unavailable | offchain BTC moves still work through arkd | covenant spends stop: no mint/merge/fill/redeem/renew | frozen (not lost) | fills stop; maker cancel still works (maker+arkd leaf) |
-| arkd censors or disappears | unroll + CSV exit of BTC VTXOs (proven) | **economic value not recoverable**: unilateral exit is BTC-only (SDK README:911); claims recover only their 330-sat carrier | **no unilateral path** (NUMS leaf); after the batch expires the operator's sweep leaf takes it, so it comes back only through the operator | maker exits own offer coin after CSV (carrier + accumulated proceeds) |
+| arkd censors or disappears | unroll + CSV exit of BTC VTXOs (proven) | **economic value not recoverable**: unilateral exit is BTC-only (SDK README:911); claims recover only their 330-sat carrier | **no exit path**; after the batch expires the operator's sweep path takes it, so it comes back only through the operator | maker exits own offer coin after CSV (carrier + accumulated proceeds) |
 | arkd + emulator collude | — | can steal | can steal | can steal |
 
 Long-lived markets therefore depend on (a) a live keeper renewing covenant VTXOs before batch expiry (proven while

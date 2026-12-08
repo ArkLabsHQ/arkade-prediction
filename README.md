@@ -53,7 +53,7 @@ the full-suite log is `docs/evidence/e2e-regtest.txt`.
 | 11 | Kill and restart at submission boundaries | PASS | `test/e2e/fault-recovery.test.ts` (before/after submit), `test/e2e/finalize-recovery.test.ts` (between arkd accept and finalize) | same files |
 | 12 | Redeploy, backup and restore on one volume | PASS | `docs/evidence/docker-redeploy.txt` | `DOCKER_E2E=1` + `test/e2e/docker-redeploy.test.ts` |
 | 13a | Collaborative offboard and unilateral exit of BTC | PASS | `test/e2e/withdrawal.test.ts` | `withdrawal.test.ts` |
-| 13b | Unilateral exit carrying claims or vault collateral | UNSUPPORTED | SDK: exits handle BTC value only; vault exit leaf is NUMS (`DECISIONS.md` 11) | — |
+| 13b | Unilateral exit carrying claims or vault collateral | UNSUPPORTED | SDK: exits handle BTC value only; vaults have no exit path (`DECISIONS.md` 11) | — |
 | 14 | Browser UI against regtest | PASS | `docs/evidence/ui/README.md` + screenshots | manual (Playwright-driven) |
 | 15 | Performance measured (final code; earlier run kept for comparison) | PASS | `docs/evidence/perf.json`, `docs/evidence/perf-24ccc96.json`, `docs/performance.md` | `node --import tsx scripts/perf.ts` |
 | 16 | Unit and property tests (104) | PASS | `docs/evidence/unit.txt` | `pnpm exec vitest run test/unit` |

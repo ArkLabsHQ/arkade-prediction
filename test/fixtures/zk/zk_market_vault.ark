@@ -19,9 +19,6 @@ contract ZkMarketVault(
   bytes32 resolvedYes,
   bytes32 resolvedNo,
   bytes32 resolvedInvalid,
-  // BIP341 NUMS point: arkd needs an exit leaf to admit the vault to batches; nobody can sign it.
-  pubkey noExitKey,
-  int exit,
   bytes32 zkAnchor,
   bytes32 conditionId,
   ECPoint alpha, G2Point betaNeg, G2Point gammaNeg, G2Point deltaNeg, ECPoint base, ECPoint pub1, ECPoint pub4
@@ -163,10 +160,5 @@ contract ZkMarketVault(
     require(tx.version == 2, "intent only");
     sets(0, 0);
     require(this.tunnel(this.activeInputIndex - 1), "tunnel");
-  }
-
-  function unilateral(signature noExitSig) tapscript {
-    require(older(exit));
-    require(checkSig(noExitSig, noExitKey));
   }
 }

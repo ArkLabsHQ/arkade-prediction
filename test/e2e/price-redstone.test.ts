@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { hex } from "@scure/base";
 import { execute, issueMarketAssets, mintSets, openVault, redeemAll, resolvePriceMarket, walletParty, contractCoin, type Ctx } from "../../src/core/actions.js";
-import { NUMS_KEY, PROGRAMS, marketContracts, type VaultTerms } from "../../src/core/market.js";
+import { PROGRAMS, marketContracts, type VaultTerms } from "../../src/core/market.js";
 import { assetScriptArgs } from "../../src/core/assets.js";
 import { feedIdBytes, latestPackages, packageSignerKey, priceReport, type RedStonePackage } from "../../src/core/redstone.js";
 import { connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, spendableAt, waitFor } from "./env.js";
@@ -132,7 +132,7 @@ describe("price market settled by RedStone's own signatures", () => {
             noTxid: a(assets.no).txid, noGidx: a(assets.no).gidx, unit: 1000n, capValue: 101_000n, feedId: feedIdBytes("BTC"),
             strike: 8228900000000n, settleAtMs: ts, ...Object.fromEntries(signers.map((k, i) => [`signers.${i}`, k])), quorum: 2n,
             closeAt, timeoutAt: closeAt + 86_400n, resolvedYes: resolved.yes.pkScript.slice(2), resolvedNo: resolved.no.pkScript.slice(2),
-            resolvedInvalid: resolved.invalid.pkScript.slice(2), noExitKey: NUMS_KEY, exit: 512n,
+            resolvedInvalid: resolved.invalid.pkScript.slice(2),
         });
         expect(() => marketContracts(ark, { ...terms, price: { ...terms.price!, quorum: 2 } })).toThrow(/majority/);
         await walletSend(ark, w, [{ script: minority.pkScript, amount: 2000n, assets: [{ assetId: assets.ctrl, amount: 1n }] }]);
