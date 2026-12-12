@@ -3,7 +3,7 @@ import { hex } from "@scure/base";
 import { expect, it } from "vitest";
 import { CARRIER_SATS, mintSets, walletParty, type Ctx } from "../../src/core/actions.js";
 import { attestationMessage, evidenceDigest, signAttestation } from "../../src/core/attestation.js";
-import { claimBoxContract, claimReceipt } from "../../src/core/claimBox.js";
+import { claimBoxContract, claimBoxReceipts, claimReceipt } from "../../src/core/claimBox.js";
 import { BINARY_VECTORS } from "../../src/core/payout.js";
 import type { BoxJson, CertificateJson, MarketJson } from "../../src/shared/api.js";
 import { connectArkade, faucet, indexerProvider, newWallet, spendableAt, waitFor } from "./env.js";
@@ -72,6 +72,8 @@ it("recovers an interrupted payout and pays a later deposit to the same box", { 
             const { vtxos: [spent] } = await indexerProvider.getVtxos({ outpoints: [{ txid: first.txid, vout: first.vout }] });
             expect(spent?.isSpent).toBe(true);
             expect(await spendableAt(ownerScript)).toEqual([]);
+            const payoutHistory = () => claimBoxReceipts(ctx, terms, "yes", { owner, ownerScript });
+            expect((await payoutHistory()).receipts).toEqual([]);
 
             server = await startServer({ port: 37430, dataDir: server.dataDir, env: { ...server.env, APM_FAULT: "" } });
             await waitFor(async () => (await server.api<MarketJson>(marketPath)).body.vault.outcome === "yes", { what: "YES resolution" });
@@ -87,6 +89,8 @@ it("recovers an interrupted payout and pays a later deposit to the same box", { 
             expect(firstReceipt).toMatchObject({ payout: 1000, carrier: 330 });
             expect(server.logs.some(line => line.includes('"msg":"finalized an interrupted submission"') && line.includes(firstReceipt.txid))).toBe(true);
             await waitFor(claimedBox, { what: "box marked claimed after the first payout" });
+            const firstPayment = { txid: firstReceipt.txid, payout: 1_000n, deposit: 330n, yes: 1n, no: 0n };
+            expect(await payoutHistory()).toEqual({ receipts: [firstPayment], incomplete: 0 });
             const second = await deposit(2n);
             const secondReceipt = await claim(second);
             expect(secondReceipt).toMatchObject({ payout: 2000, carrier: 330 });
@@ -98,6 +102,14 @@ it("recovers an interrupted payout and pays a later deposit to the same box", { 
                 [firstReceipt.txid, 1_330], [secondReceipt.txid, 2_330],
             ]));
             expect(paid).toHaveLength(2);
+
+            const history = await payoutHistory();
+            expect(history.incomplete).toBe(0);
+            expect(history.receipts).toHaveLength(2);
+            expect(history.receipts).toEqual(expect.arrayContaining([
+                firstPayment,
+                { txid: secondReceipt.txid, payout: 2_000n, deposit: 330n, yes: 2n, no: 0n },
+            ]));
         } finally {
             await creator.wallet.dispose();
         }

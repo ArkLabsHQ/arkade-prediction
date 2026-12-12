@@ -5,6 +5,7 @@ import { api, enc, useLive } from "../api.js";
 import { confirmPending, logged, registerOffer, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
 import { useApp } from "../ctx.js";
 import { PageTitle, WalletGate } from "../Flow.js";
+import { PayoutReceipts } from "../PayoutReceipts.js";
 import { canTradeMarket } from "../marketStatus.js";
 import { btc, errMsg, fromUnix, n, pct, sats, short } from "../format.js";
 import { PENDING, updateLog, useLog, type LogEntry } from "../txlog.js";
@@ -331,12 +332,12 @@ function Boxes({ session, index }: { session: Session; index: Map<string, Market
     const boxes = useAsync(() => api<{ boxes: BoxJson[] }>(`/api/boxes?ownerScript=${session.script}`).then((r) => r.boxes), [session.script]);
     useLive(() => boxes.reload());
     const rows = (boxes.data ?? []).flatMap((b) => b.coins.map((c) => ({ b, c, m: index?.get(b.marketId) })));
-    const paid = (boxes.data ?? []).filter((b) => b.status === "claimed" && b.coins.length === 0);
+    const history = (boxes.data ?? []).filter(b => b.status === "claimed" || index?.get(b.marketId)?.vault.phase === "resolved");
     return (
         <Panel title="Automatic payouts">
             {!!boxes.error && boxes.data && <p className="account-inline-note">Could not refresh automatic payouts. Showing the last known status.</p>}
             {!boxes.data ? (boxes.error ? <ErrorBox error={boxes.error} onRetry={boxes.reload} /> : <Loading what="automatic payouts" />)
-                : rows.length === 0 && paid.length === 0 ? (
+                : rows.length === 0 && history.length === 0 ? (
                     <EmptyState title="No automatic payouts yet">When you place a bet, choose “Get paid automatically” to send any winnings straight to your wallet.</EmptyState>
                 ) : rows.length > 0 && (
                     <div className="table-wrap">
@@ -351,7 +352,7 @@ function Boxes({ session, index }: { session: Session; index: Map<string, Market
                                                 ? `${n(sharesIn(c, m.terms.assets.yes))} ${m.outcomes[0]}, ${n(sharesIn(c, m.terms.assets.no))} ${m.outcomes[1]}`
                                                 : c.assets.map((a) => `${n(a.amount)} × ${short(a.assetId)}`).join(", ")}
                                         </td>
-                                        <td data-label="Payout">{b.status === "claimed" ? "Paid" : m?.vault.phase === "resolved" ? "Payout pending" : "Waiting for result"}</td>
+                                        <td data-label="Payout">{m?.vault.phase === "resolved" ? "Payout pending" : "Waiting for result"}</td>
                                         <td>{m && b.status === "watching" && <WithdrawButton session={session} m={m} coin={c} onDone={boxes.reload} />}</td>
                                     </tr>
                                 ))}
@@ -359,14 +360,17 @@ function Boxes({ session, index }: { session: Session; index: Map<string, Market
                         </table>
                     </div>
                 )}
-            {paid.length > 0 && (
+            {history.length > 0 && (
                 <ul className="plain account-history-summary">
-                    {paid.map((b) => (
-                        <li key={b.script}>
-                            <Link to={`/markets/${enc(b.marketId)}`}>{index?.get(b.marketId)?.question ?? "Market"}</Link>
-                            <span className="muted"> · Sent to this wallet</span>
-                        </li>
-                    ))}
+                    {history.map(b => {
+                        const market = index?.get(b.marketId);
+                        const key = [session.script, b.script, market?.vault.outcome, ...b.coins.map(c => c.txid + ":" + c.vout)].join("/");
+                        return <li key={key}>
+                            {market?.vault.phase === "resolved" && market.vault.outcome
+                                ? <PayoutReceipts box={b} session={session} market={market} />
+                                : <Link to={`/markets/${enc(b.marketId)}`}>View market for payout details</Link>}
+                        </li>;
+                    })}
                 </ul>
             )}
         </Panel>

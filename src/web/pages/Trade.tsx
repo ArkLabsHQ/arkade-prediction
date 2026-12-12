@@ -357,7 +357,7 @@ function Position({ m, chain, session, onChanged }: Live) {
                     <p>{[boxYes > 0n ? `${n(boxYes)} ${m.outcomes[0]}` : null, boxNo > 0n ? `${n(boxNo)} ${m.outcomes[1]}` : null].filter(Boolean).join(" and ")} held for settlement.</p>
                     <Link to="/portfolio">{outcome ? "View payout status in Portfolio" : "Manage or withdraw shares in Portfolio"}</Link>
                 </div>
-            ) : claimed && <div className="trade-automatic"><strong>Automatic payout sent</strong><Link to="/portfolio">View wallet balance</Link></div>}
+            ) : claimed && <div className="trade-automatic"><strong>Automatic payout reported</strong><Link to="/portfolio">Verify payout in Portfolio</Link></div>}
             {outcome && hasShares && (
                 <div className="trade-payout">
                     <div><span>Wallet payout</span><strong>{sats(payout)}</strong></div>

@@ -18,6 +18,12 @@ Open [Arkade Sprint](http://127.0.0.1:41900/demo) and back Comet or Volt. Two te
 - At the default settings the winner receives 1,330 sats and the other side gets 330 sats. Both amounts include the refundable 330-sat deposit. The demo discards its temporary keys after trading, leaving any test balances inaccessible. It never uses your saved wallet.
 - For manual trading, open [Markets](http://127.0.0.1:41900/markets), create a test wallet and request sats. The [operator console](http://127.0.0.1:41901) and Executor administration endpoint are loopback-only by default. Never use real bitcoin here.
 
+## Check an automatic payout
+
+Open [Portfolio](http://127.0.0.1:41900/portfolio) with the wallet that bought the shares. Under **Automatic payouts**, choose **Verify payouts** for a resolved market. Each receipt separates winnings from the deposit returned to your wallet. A losing share can still show a deposit return.
+
+The browser checks the wallet’s payout address, the transaction that spent each deposit and the amount paid against the resolved vault. It uses the registered market and indexed history, so it can recover receipts without the local trade log. Batch renewals and withdrawals do not count as payouts. If a proof is missing, retry verification after the indexer catches up.
+
 ## What runs unattended
 
 The app uses Arkade SDK 0.5.22, compiler 0.2.0 and the integrated arkd signer. The [contracts](contracts/README.md) import reusable [price verification spells](packages/spellbook/README.md). Historical artifacts stay available for existing markets and orders. Keep the original signing service available for legacy contracts that require it.
@@ -43,7 +49,7 @@ pnpm test:all
 pnpm regtest:down
 ```
 
-Run the browser tests with the app up. `pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer before reopening Portfolio. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
+Run the browser tests with the app up. `pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer, then reopen Portfolio and check its receipt without the local activity log. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
 
 `pnpm test:browser` runs the Sprint demo. It checks mobile and desktop, paused and reduced motion, reopening a confirmed ticket, the actual payout and the market timeline. The renewal variant closes the tab, renews the purchased claim box in a regtest batch without the buyer key and verifies the batch ID and final return on the reopened ticket. `pnpm demo` exercises the four-trader CLI flow. `pnpm test:all` runs the unit, fill-planner and regtest suites. Three live RedStone tests require authenticated gateway access via `REDSTONE_API_KEY`. Signed replay tests run offline from the feed. Stop services with `pnpm regtest:down` to keep local volumes.
 

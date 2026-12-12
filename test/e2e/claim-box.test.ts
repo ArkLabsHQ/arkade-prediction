@@ -2,11 +2,11 @@ import { describe, expect, it } from "vitest";
 import { networks, SingleKey } from "@arkade-os/sdk";
 import { postOffer, resolveMarket, spendableCoins, takeOffers, walletParty, mintSets, execute, type Ctx } from "../../src/core/actions.js";
 import { attestationMessage, evidenceDigest, signAttestation } from "../../src/core/attestation.js";
-import { autoClaim, claimBoxContract, claimReceipt } from "../../src/core/claimBox.js";
+import { autoClaim, claimBoxContract, claimBoxReceipts, claimReceipt } from "../../src/core/claimBox.js";
 import { BINARY_VECTORS } from "../../src/core/payout.js";
 import { renewCovenantVtxos } from "../../src/core/renewal.js";
 import { arkProvider, connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, randomP2TR, waitFor } from "./env.js";
-import { createMarket, network } from "./market.js";
+import { createMarket, network, walletSend } from "./market.js";
 
 describe("claim box: owner offline through renewal and payout", () => {
     it("renews and redeems a holder's claims without the holder's key", { timeout: 900_000 }, async () => {
@@ -27,9 +27,18 @@ describe("claim box: owner offline through renewal and payout", () => {
         const posted = await postOffer(ctx, lp, ask, 5n);
         const askCoin = await waitFor(async () => (await spendableCoins(ctx, posted.contract.pkScript)).find((c) => c.txid === posted.txid), { what: "ask" });
 
-        // Dana buys 3 YES straight into her claim box, then goes offline: no more Dana signatures below.
         const owner = { owner: await danaW.identity.xOnlyPublicKey(), ownerScript: dana.script };
         const box = claimBoxContract(ark, m.terms, owner);
+        const returned = await walletSend(ark, lpW, [
+            { script: box.pkScript, amount: 330n, assets: [{ assetId: m.assets.no, amount: 1n }] },
+        ]);
+        const toWithdraw = await waitFor(async () => (await spendableCoins(ctx, box.pkScript)).find(c => c.txid === returned),
+            { what: "claim to withdraw" });
+        const withdrawal = await execute(ctx, [{ kind: "tapscript", coin: toWithdraw, contract: box, fn: "withdraw" }],
+            [{ script: dana.script, amount: BigInt(toWithdraw.value), assets: toWithdraw.assets }], dana);
+        await waitFor(async () => (await dana.coins()).some(c => c.txid === withdrawal.txid), { what: "owner withdrawal" });
+
+        // Dana buys 3 YES straight into her claim box, then goes offline: no more Dana signatures below.
         const bought = await takeOffers(ctx, dana, [{ offer: { terms: ask, coin: askCoin }, qty: 3n }], { maxSpendSats: 2100n, receiveScript: box.pkScript });
         let boxCoin = await waitFor(async () => (await spendableCoins(ctx, box.pkScript)).find((c) => c.txid === bought.txid), { what: "box funded" });
         expect(boxCoin.assets).toEqual([{ assetId: m.assets.yes, amount: 3n }]);
@@ -73,6 +82,10 @@ describe("claim box: owner offline through renewal and payout", () => {
         const receipt = await waitFor(() => claimReceipt(ctx, m.terms, "yes", ticket), { what: "renewed ticket receipt", timeoutMs: 15_000 });
         expect(receipt).toEqual({ txid: paid.txid, payout: 3000, carrier: 330, commitments: [commitmentTxid] });
         await expect(claimReceipt(ctx, m.terms, "yes", { ...ticket, ownerScript: "00" })).rejects.toThrow(/recipient/);
+        expect(await claimBoxReceipts(ctx, m.terms, "yes", owner)).toEqual({
+            receipts: [{ txid: paid.txid, payout: 3_000n, deposit: 330n, yes: 3n, no: 0n }],
+            incomplete: 0,
+        });
         console.log(`box renew=${commitmentTxid} autoClaim=${paid.txid}`);
     });
 });

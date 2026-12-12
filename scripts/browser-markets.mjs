@@ -195,18 +195,38 @@ try {
 
         step("Check the offline payout and reopen the buyer's Portfolio");
         const indexer = new RestIndexerProvider(arkServer.href);
+        let payment;
         await expect.poll(async () => {
             const { vtxos } = await indexer.getVtxos({ scripts: [box.script] });
             const spent = vtxos.filter(coin => !coin.settledBy && coin.isSpent && coin.arkTxId &&
                 coin.value === deposit && coin.assets?.some(a => a.assetId === market.terms.assets.yes && a.amount === 1n));
             if (spent.length !== 1) return [];
-            return (await indexer.getVtxos({ outpoints: [{ txid: spent[0].arkTxId, vout: 1 }] })).vtxos
+            payment = spent[0].arkTxId;
+            return (await indexer.getVtxos({ outpoints: [{ txid: payment, vout: 1 }] })).vtxos
                 .map(coin => [coin.script, coin.value, coin.assets ?? []]);
         }, { timeout: 60_000 }).toEqual([[buyerWallet.script, unit + deposit, []]]);
         buyer = observe(await buyerContext.newPage());
         await buyer.goto(new URL("/portfolio", base).href);
         await exactBalance(buyer, buyerWallet.amount - price + unit);
-        await expect(panel(buyer, "Automatic payouts").getByText(/Sent to this wallet/i)).toBeVisible({ timeout: 20_000 });
+        step("Verify the actual payout from the indexer without the buyer's local trade log");
+        await buyer.evaluate(script => localStorage.removeItem("apm.log." + script), buyerWallet.script);
+        await buyer.reload();
+        const history = panel(buyer, "Automatic payouts").locator(".payout-receipts")
+            .filter({ has: buyer.getByRole("link", { name: question, exact: true }) });
+        await history.getByRole("button", { name: "Verify payouts", exact: true }).click();
+        await expect(history.getByRole("status")).toHaveText("1 payout verified", { timeout: 30_000 });
+        const receipt = history.locator(".payout-receipt");
+        await expect(receipt).toHaveCount(1);
+        await expect(receipt.locator("dd")).toHaveText([
+            sats(unit + deposit), sats(unit), sats(deposit), "1 " + outcome, /.+/,
+        ]);
+        await expect(receipt.locator(".mono")).toHaveAttribute("title", payment);
+        for (const width of [320, 1440]) {
+            await buyer.setViewportSize({ width, height: 900 });
+            await expect(receipt).toBeVisible();
+            assert(await buyer.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Payout receipt overflow");
+            if (process.env.APM_CAPTURE_DIR) await history.screenshot({ path: process.env.APM_CAPTURE_DIR + "/payout-" + width + ".png" });
+        }
     }
 
     assert.deepEqual(errors, [], "Unhandled page errors");

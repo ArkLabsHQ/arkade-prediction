@@ -1,0 +1,93 @@
+.payout-receipts {
+    display: grid;
+    gap: var(--s3);
+    min-width: 0;
+    padding-block: var(--s2);
+}
+
+.payout-receipts-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+    align-items: center;
+    gap: var(--s2) var(--s4);
+}
+
+.payout-market-name {
+    font-size: 15px;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+}
+
+.payout-receipts-status,
+.payout-receipts-unavailable {
+    color: var(--fg-2);
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.payout-receipts-status { margin-top: var(--s1); }
+.payout-receipts-status[data-verified="true"] { color: var(--bid); }
+.payout-receipts-unavailable { color: var(--warn); }
+.payout-receipts-head .btn[aria-disabled="true"] {
+    opacity: .65;
+    cursor: default;
+    transform: none;
+}
+
+.payout-receipts-list {
+    display: grid;
+    gap: var(--s2);
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.payout-receipt {
+    border: 1px solid var(--line-2);
+    border-inline-start: 2px solid var(--bid);
+    background: var(--bg);
+    padding: var(--s3);
+    animation: payout-receipt-in .2s ease-out;
+}
+
+.payout-receipt-values {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+    align-items: baseline;
+    gap: var(--s3) var(--s4);
+    margin: 0;
+}
+
+.payout-receipt-values dt {
+    color: var(--fg-2);
+    font-size: 12px;
+}
+
+.payout-receipt-values dd {
+    margin: 2px 0 0;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.payout-receipt-total strong {
+    color: var(--bid);
+    font-size: 19px;
+    font-weight: 690;
+    line-height: 1.15;
+}
+
+@keyframes payout-receipt-in {
+    from { opacity: 0; transform: translateY(3px); }
+}
+
+@media (max-width: 500px) {
+    .payout-receipts-head { grid-template-columns: minmax(0, 1fr); }
+    .payout-receipts-head .btn { justify-self: start; }
+    .payout-receipt-values { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .payout-receipt-total { grid-column: 1 / -1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .payout-receipt { animation: none; }
+}

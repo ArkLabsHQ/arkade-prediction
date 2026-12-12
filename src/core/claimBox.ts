@@ -1,4 +1,4 @@
-import { Transaction } from "@arkade-os/sdk";
+import { Transaction, type VirtualCoin } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { traceRenewals } from "../../packages/executor/src/history.js";
 import claimBoxArtifact from "../../contracts/artifacts/claim_box.json" with { type: "json" };
@@ -74,8 +74,24 @@ export async function claimReceipt(
     const share = coin.assets?.[0];
     if (coin.assets?.length !== 1 || share?.assetId !== terms.assets[ticket.side] ||
         share.amount !== ticket.quantity || ticket.quantity <= 0n) throw new Error("Claim box does not match the purchased shares.");
-    if (!coin.isSpent || !coin.arkTxId || !coin.spentBy) return;
+    if (!coin.isSpent || coin.settledBy) return;
+    const receipt = await verifySpend(indexer, terms, outcome, hex.encode(resolvedVault(ctx.ark, terms, outcome).pkScript), ticket.ownerScript, coin);
+    if (!receipt || receipt === "withdrawal") return;
+    return { txid: receipt.txid, commitments, payout: Number(receipt.payout), carrier: coin.value };
+}
 
+export interface PayoutReceipt {
+    txid: string;
+    payout: bigint;
+    deposit: bigint;
+    yes: bigint;
+    no: bigint;
+}
+
+async function verifySpend(
+    indexer: Ctx["indexer"], terms: VaultTerms, outcome: BinaryOutcome, vaultScript: string, ownerScript: string, coin: VirtualCoin,
+): Promise<PayoutReceipt | "withdrawal" | undefined> {
+    if (!coin.arkTxId || !coin.spentBy) return;
     const txid = coin.arkTxId;
     const [{ txs }, { vtxos }] = await Promise.all([
         indexer.getVirtualTxs([txid, coin.spentBy]),
@@ -86,27 +102,59 @@ export async function claimReceipt(
     const checkpoint = transactions.find(t => t.id === coin.spentBy);
     const vault = vtxos.find(v => v.txid === txid && v.vout === 0);
     const paid = vtxos.find(v => v.txid === txid && v.vout === 1);
-    if (!checkpoint || !claim || !vault || !paid) return;
+    if (!checkpoint || !claim || !vault) return;
     const spends = (tx: Transaction, i: number, prev: string, vout: number) => {
         if (tx.inputsLength <= i) return false;
         const input = tx.getInput(i);
         return input.txid && hex.encode(input.txid) === prev && input.index === vout;
     };
-    if (!spends(claim, 1, checkpoint.id, 0) || !spends(checkpoint, 0, coin.txid, coin.vout)) {
-        throw new Error("The payout does not spend this claim box.");
-    }
+    if (!spends(checkpoint, 0, coin.txid, coin.vout)) throw new Error("The checkpoint does not spend this claim box.");
+    const yes = held(coin, terms.assets.yes);
+    const no = held(coin, terms.assets.no);
+    if (claim.inputsLength === 1 && spends(claim, 0, checkpoint.id, 0) && vault.script === ownerScript
+        && held(vault, terms.assets.yes) === yes && held(vault, terms.assets.no) === no) return "withdrawal";
+    if (!paid) return;
+    if (!spends(claim, 1, checkpoint.id, 0)) throw new Error("The payout does not spend this claim box.");
     for (const row of [vault, paid]) {
         const output = claim.outputsLength > row.vout && claim.getOutput(row.vout);
         if (!output || !output.script || hex.encode(output.script) !== row.script || output.amount !== BigInt(row.value)) {
             throw new Error("Indexed output does not match the claim transaction.");
         }
     }
-    const script = hex.encode(resolvedVault(ctx.ark, terms, outcome).pkScript);
-    if (vault.script !== script || held(vault, terms.assets.ctrl) !== 1n) throw new Error("The payout does not match the resolved vault.");
-    const burns = ticket.side === "yes" ? [ticket.quantity, 0n] : [0n, ticket.quantity];
-    const payout = redemptionPayout(burns, BINARY_VECTORS[outcome], terms.unitSats);
-    if (paid.script !== ticket.ownerScript || paid.assets?.length || BigInt(paid.value) !== BigInt(coin.value) + payout) {
+    if (vault.script !== vaultScript || held(vault, terms.assets.ctrl) !== 1n) throw new Error("The payout does not match the resolved vault.");
+    const payout = redemptionPayout([yes, no], BINARY_VECTORS[outcome], terms.unitSats);
+    const deposit = BigInt(coin.value);
+    if (paid.script !== ownerScript || paid.assets?.length || BigInt(paid.value) !== deposit + payout) {
         throw new Error("The returned amount or recipient does not match your ticket.");
     }
-    return { txid, commitments, payout: Number(payout), carrier: coin.value };
+    return { txid, payout, deposit, yes, no };
+}
+
+/** A restored wallet can find payouts from its contract alone. Only terminal spends count, never batch transfers. */
+export async function claimBoxReceipts(
+    ctx: Pick<Ctx, "ark" | "indexer">, terms: VaultTerms, outcome: BinaryOutcome, owner: BoxOwner,
+) {
+    const script = hex.encode(claimBoxContract(ctx.ark, terms, owner).pkScript);
+    const vault = hex.encode(resolvedVault(ctx.ark, terms, outcome).pkScript);
+    const recipient = hex.encode(owner.ownerScript);
+    const { vtxos } = await ctx.indexer.getVtxos({ scripts: [script] });
+    const spends = new Map<string, VirtualCoin>();
+    for (const v of vtxos) {
+        if (v.script !== script || !v.isSpent || v.settledBy) continue;
+        if (held(v, terms.assets.yes) + held(v, terms.assets.no) === 0n) continue;
+        spends.set(v.txid + ":" + v.vout, v);
+    }
+
+    const receipts = new Map<string, PayoutReceipt>();
+    let incomplete = 0;
+    const coins = [...spends.values()];
+    for (let i = 0; i < coins.length; i += 4) {
+        const batch = await Promise.allSettled(coins.slice(i, i + 4).map(coin =>
+            verifySpend(ctx.indexer, terms, outcome, vault, recipient, coin)));
+        for (const result of batch) {
+            if (result.status === "rejected" || !result.value) incomplete++;
+            else if (result.value !== "withdrawal") receipts.set(result.value.txid, result.value);
+        }
+    }
+    return { receipts: [...receipts.values()], incomplete };
 }
