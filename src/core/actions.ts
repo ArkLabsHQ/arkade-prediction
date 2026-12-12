@@ -473,14 +473,14 @@ export async function takeOffers(
         ...(routed ? [{ script: limits.receiveScript!, amount: carrier, assets: received }] : []),
         ...changeOutput(taker, walletIn, satsLeft, delivered, routed ? [] : received),
     ], taker);
-    return { ...result, qty, notional };
+    return { ...result, qty, notional, receiveVout: routed ? legs.length : undefined };
 }
 
 /**
  * Keeper match: a YES bid and a NO bid whose prices sum to at least one unit fund a mint of `qty` sets.
  * No maker signs; the surplus goes to `surplusScript` (or stays with the YES bid when below a carrier).
  */
-export async function mintMatch(ctx: Ctx, terms: VaultTerms, yesBid: LiveOffer, noBid: LiveOffer, qty: bigint, surplusScript: Uint8Array) {
+export async function mintMatch(ctx: Ctx, terms: VaultTerms, yesBid: LiveOffer, noBid: LiveOffer, qty: bigint, surplusScript?: Uint8Array) {
     const { vault } = marketContracts(ctx.ark, terms);
     const coin = await contractCoin(ctx, vault, terms.assets.ctrl);
     if (!coin) throw new Error("market vault not found");
@@ -489,7 +489,7 @@ export async function mintMatch(ctx: Ctx, terms: VaultTerms, yesBid: LiveOffer, 
     const surplus = qty * (yesBid.terms.priceSats + noBid.terms.priceSats - terms.unitSats);
     if (surplus < 0n) throw new Error("bids do not cross");
     const outs = [legOutput(ctx, { offer: yesBid, qty }), legOutput(ctx, { offer: noBid, qty })];
-    const keepSurplus = surplus >= CARRIER_SATS;
+    const keepSurplus = surplusScript && surplus >= CARRIER_SATS;
     if (!keepSurplus) outs[0] = { ...outs[0]!, amount: outs[0]!.amount + surplus };
     return execute(ctx, [
         { kind: "covenant", coin, contract: vault, fn: "mint", args: { n: qty } },

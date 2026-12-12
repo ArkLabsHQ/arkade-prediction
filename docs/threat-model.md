@@ -4,17 +4,18 @@
 
 | Rule | Enforced by | Evidence |
 |---|---|---|
-| Unilateral exit of plain BTC VTXOs (CSV + owner key) | Bitcoin consensus after unroll | withdrawal.test.ts (keyless pre-signed exit recovered 59,702 sats) |
-| Every offchain spend co-signed by the operator | Bitcoin consensus on the 2-of-2 leaves, arkd policy | all e2e |
-| Covenant rules (collateral, vectors, prices, recipients, tunnels) | **emulator** before co-signing; arkd cannot spend covenant leaves alone | covenant-refusal assertions in vault-lifecycle, offers, renewal, claim-box, settlement-paths |
-| Asset conservation / control-asset reissuance | **arkd** asset validation (v0.9.16) and the emulator's packet checks | vault-lifecycle (mint without collateral refused) |
-| Oracle outcome | oracle signature checked **in the covenant**; source truth is the attestor's read of Polygon finalized state | settlement-paths, polymarket-live |
-| Close / timeout / offer expiry | **emulator wall clock** (`OP_CHECKTIME`) | settlement-paths, offers |
+| Unilateral exit of plain BTC VTXOs (CSV + owner key) | Bitcoin consensus after unroll | withdrawal.test.ts |
+| Every offchain spend co-signed by the operator | Tapscript signatures and arkd policy | funded regtest paths |
+| Covenant rules (collateral, vectors, prices, recipients) | **Arkade signer** before signing a v3 covenant spend. A separate covenant signer handles legacy leaves. | covenant-refusal assertions in vault-lifecycle, offers, renewal, claim-box, settlement-paths |
+| Asset conservation / control-asset reissuance | **arkd** asset validation and contract packet checks | vault-lifecycle (mint without collateral refused) |
+| Oracle outcome | Signature checked in the covenant. The attestor reads the configured source. | settlement-paths, polymarket-live, sources-replay |
+| Close / timeout / offer expiry | Covenant signer wall clock (`OP_CHECKTIME`) | settlement-paths, offers |
 | Market listing, order book, keeper scheduling | server (holds no user keys; see §2a for what it can still do) | server-flow, fault-recovery |
+| Registered renewals and expiry returns | Executor schedules transactions. The signer enforces exact-value renewal and the maker's committed return. | executor-renewal.test.ts |
 
-Extended Arkade opcodes are not Bitcoin consensus rules. Anyone who controls both the arkd signer and the emulator
-key can sign any spend of a covenant VTXO; the covenants protect users against everyone else (makers, takers,
-keepers, the market creator, the server, the LP and the attestor).
+Bitcoin validates the signatures and tapscript. The covenant depends on the signer correctly running the
+extended opcodes. An attacker who controls the integrated v3 signer key can bypass that service's rules.
+The legacy split-signer path requires both the operator's key and the separate signer's key.
 
 ## 2a. What a compromised app server can do
 
@@ -25,9 +26,10 @@ The server holds no user keys and cannot sign covenant spends, but it is not pow
   a self-built copy of `src/web` or a CLI using `src/core`, pointed at the API.
 - **It serves market terms and offer listings.** A trusted client audits them against the indexer before moving
   money; an untrusted client cannot tell forged terms from real ones.
-- **It can withhold certificates.** Only the server asks the attestor to sign. If it never does, an imported
-  market reaches its timeout and anyone can settle it as INVALID (50/50) instead of the true outcome.
-- **It can delay** matching, renewals and auto-claims; delayed renewals end in the sweep case of §3.
+- **It can withhold certificates.** The server handles automatic attestation requests. Without a valid certificate,
+  an imported market reaches its timeout and anyone can settle it as INVALID (50/50).
+- **It can delay** matching, watch registration and auto-claims. Executor can continue registered work during an
+  app outage. A position without a successful renewal can still be swept at batch expiry.
 - **In the single-container deployment it holds the attestor key** (`ORACLE_SECRET_KEY` on the app), so it can
   also pick the outcome of imported markets bound to that key, as in the key-compromise row of §3.
 - **Its admin port is unauthenticated** and relies on edge protection; anyone past the edge can trigger imports,
@@ -36,28 +38,29 @@ The server holds no user keys and cannot sign covenant spends, but it is not pow
 
 ## 2. Spending authority over pooled collateral
 
-No single key can withdraw vault collateral. The vault has no exit path: every function needs the emulator to run
-its covenant and arkd to co-sign. arkd v0.9.27 and later accept such an output in a batch registration request and
-as a boarding input, so the keeper renews it through batch swaps. The market creator, the LP and the server
-operator hold no key that spends the vault.
+The vault offers covenant payouts for valid merges and redemptions. It has no holder-controlled Bitcoin exit,
+and no automatic or owner-only withdrawal of the base. New markets use a 330-sat base by default. Once all
+payable claims are redeemed the base stays locked with CTRL. The app issuer, market creator and LP have no
+wallet-key path to that remainder. Renewal keeps script, value and assets together in a fresh VTXO.
 
 ## 3. Failure scenarios (who keeps what)
 
 | Failure | Plain BTC (wallet, payouts) | Open claims (YES/NO in wallet or box) | Collateral in vault | Orders |
 |---|---|---|---|---|
-| Server / keeper down | unaffected | unaffected; users can mint, merge, trade P2P and redeem with the SDK/CLI | unaffected | makers cancel themselves; nothing renews: VTXOs approach expiry (see below) |
-| Keeper down past VTXO expiry | user must renew own coins (wallet settle) or exit | expired claim VTXOs are swept by arkd → recoverable only with operator cooperation | expired vault swept by arkd → recoverable via intent only with operator cooperation | same as claims |
+| Server / keeper down | wallet works with reachable arkd | holder can use a trusted client with known terms. Auto-claim waits for keeper. | existing Executor watches can renew. Other vaults still need renewal. | makers can cancel. Executor can finish previously registered work. New expiry returns need keeper registration. |
+| Required renewal missed past VTXO expiry | user must renew own coins (wallet settle) or exit | swept claim VTXOs need operator cooperation for recovery | swept vault needs operator cooperation for recovery | swept offers need operator cooperation |
 | Attestor down / source unresolved | unaffected | value pending; merge of complete sets always works | stays locked until attestation or the precommitted timeout (INVALID) | trading continues |
 | Server withholds the certificate, or source metadata changes (quarantine) | unaffected | at timeout anyone can settle INVALID (50/50); winners lose the difference | paid per the INVALID vector | — |
 | Source oracle corrupted (wrong final payout on Polygon) | — | mirrored claims pay the corrupted vector; the attestor cannot repair it | paid out per that vector | — |
 | Attestor key compromised / equivocates | — | attacker can pick YES/NO/INVALID for markets bound to that key; **cannot** make a vault pay two vectors (one-shot resolution) | paid per the first resolution submitted | — |
-| Emulator unavailable | offchain BTC moves still work through arkd | covenant spends stop: no mint/merge/fill/redeem/renew | frozen (not lost) | fills stop; maker cancel still works (maker+arkd leaf) |
-| arkd censors or disappears | unroll + CSV exit of BTC VTXOs (proven) | **economic value not recoverable**: unilateral exit is BTC-only (SDK README:911); claims recover only their 330-sat carrier | **no exit path**; after the batch expires the operator's sweep path takes it, so it comes back only through the operator | maker exits own offer coin after CSV (carrier + accumulated proceeds) |
-| arkd + emulator collude | — | can steal | can steal | can steal |
+| Executor unavailable | unaffected | wallet claims unaffected. Registered boxes cannot renew through Executor. | remote renewal may be missed, and the app retries its watch | expired return and remote renewal can stall |
+| Legacy separate signer unavailable | offchain BTC works if arkd remains available | legacy covenant actions stall | legacy vault actions stall | legacy covenant actions stall. Maker cancellation still uses maker + arkd. |
+| arkd censors or disappears | unroll + CSV exit of BTC VTXOs | unilateral exit recovers only the sats in the output, with no claim value | no holder-controlled Bitcoin exit. Recovery of a swept coin requires the operator. | maker may exit the offer's sats after unroll and CSV |
+| v3 signer key compromised, or both legacy keys compromised | owner's wallet key still required for its ordinary wallet leaf | covenant-held claims at risk | at risk | at risk |
 
-Long-lived markets therefore depend on (a) a live keeper renewing covenant VTXOs before batch expiry (proven while
-the user is offline: renewal.test.ts, claim-box.test.ts, deployed container renewed 7 VTXOs in one batch) and (b) the
-operator and emulator being honest and available. This is reported as a limitation, not solved.
+Long-lived markets rely on an honest and available Arkade signer and successful renewal before each batch
+expires. A v3 watch needs the keeper to register it and monitor errors, then depends on Executor availability.
+Legacy renewals depend on the local keeper and the original signer configuration.
 
 ## 4. Source and oracle trust
 
@@ -85,37 +88,39 @@ operator and emulator being honest and available. This is reported as a limitati
 
 ## 5. Keeper powers
 
-Keepers hold no user keys. Every keeper transaction is covenant-constrained: renewals must tunnel script, value
-and assets to the paired output; settles pay the maker's committed script; mint-matches pay each bid exactly its
-price-bounded fill and the vault exactly `qty × unit`; auto-claims pay the box owner everything released.
-A keeper can only choose *when* (or whether) to act and receives match surplus. A malicious keeper could delay
-renewals until expiry (see §3) or front-run fills; it cannot redirect funds.
+Keepers hold no user keys. The covenants fix the destinations and amounts. Renewals preserve script, value
+and assets. Settlements return the remainder to the maker. Matching pays each bid's constrained fill and
+locks `qty × unit` in the vault. Auto-claims pay the box owner. The keeper can choose which match to submit
+and when to act. It can receive match surplus when it has a configured output.
+
+Executor holds its own service keys and stores contract watches. It cannot change a v3 covenant's payout
+or spend a participant's ordinary wallet. Its outage can still delay renewal or settlement. With both
+Executor URLs configured, the keeper avoids a parallel local attempt for eligible v3 work. Watch failure is
+an operational alert and should be investigated before the VTXO expires.
 
 ## 6. Time
 
-Close and timeout use the emulator's clock, not Bitcoin time; a misconfigured emulator clock can open resolution
-early or late. Arkade tx locktime is rewritten by arkd and is never used as a deadline. CSV exit delays are
-Bitcoin-enforced (median time past).
+Close and timeout read the covenant signer's clock. A misconfigured clock can shift when resolution becomes
+available. Arkade rewrites transaction locktime, so the protocol reads explicit covenant deadlines. Bitcoin
+enforces CSV exit delays using median time past for time-based exits.
 
 ## 7. Known residual risks
 
 1. Oracle equivocation picks the winner of the race to resolve; detected and shown (`conflicting-certificates`).
 2. Operator signer rotation: covenant leaves commit to the current arkd key; after rotation, existing contract
    VTXOs need deprecated-signer cooperation to move (not exercised).
-3. Fee policy changes: renewals preserve value exactly; nonzero intent fees would need a keeper fee input
-   (not implemented; Mutinynet and regtest advertise zero fees, preflight checks it).
+3. Fee policy changes can block exact-value renewal. Sponsored renewal for nonzero intent fees is outside
+   the verified flow. The current regtest pins use zero fees.
 4. A stray coin paid to a vault or offer script is ignored (vault = coin holding CTRL; offers follow their own
    coin lineage) but stays unspendable by the covenants.
 5. A halt after early source resolution is enforced by the app only; other clients can still fill resting offers
    until their makers cancel them.
-6. An Arkade transaction arkd accepted but nobody finalizes leaves its inputs spent and its outputs missing.
-   The keeper finalizes its own wallet-funded transactions from stored checkpoints; for covenant transactions
-   the emulator finalizes, and if it never does the workflow waits in `submitting` (visible in the overview)
-   because nothing on our side can complete it.
+6. Accepted intents and unfinalized Arkade transactions can hold coins in a pending state. The keeper
+   retries known finalization with its journaled checkpoints and reconciles the indexer before resubmitting.
+   A legacy signer owns the finalization it handles. Unresolved local workflows stay visible in `submitting`.
 7. Swept offer coins are marked `gone`; recovering them through the keeper's renewal path is not implemented.
 8. The browser audit assumes the indexer keeps a market's genesis and vault transactions for the market's
    lifetime; if it prunes them, money actions on old markets are blocked rather than allowed.
-9. Every output of an Arkade transaction inherits the batch expiry of the coins it spends. Claims paid out of a
-   vault the keeper is about to renew can therefore expire within the renewal threshold (default 1 h). A holder
-   who stays offline must receive into a claim box (renewed by the keeper) or renew with their own wallet; a
-   regtest drill lost unrenewed test coins this way when they descended from an old batch.
+9. Arkade outputs inherit expiry from the inputs they spend. Claims or payouts can therefore arrive close to
+   expiry. A holder can renew wallet coins directly or use a registered claim box for unattended claim renewal.
+   A historical regtest drill lost unrenewed test coins descended from an old batch.

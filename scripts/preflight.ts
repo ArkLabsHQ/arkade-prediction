@@ -24,12 +24,11 @@ async function main() {
     check("intent fees", true, j(info.fees));
     check("tx limits", Number(info.maxTxWeight) >= 20_000, `maxTxWeight ${info.maxTxWeight}, maxOpReturnOutputs ${info.maxOpReturnOutputs}, dust ${info.dust}`);
 
-    const emu = new RestEmulatorProvider(env.EMULATOR_URL || urls.emulator!);
-    const emuInfo = await emu.getInfo();
-    const pinned = resolveEmulatorPubkey(networks[network], env.EMULATOR_PUBKEY || undefined);
-    check("emulator key == pin", emuInfo.signerPubkey === pinned, `live ${emuInfo.signerPubkey}, pinned ${pinned}`);
-    check("emulator version", true, `${(emuInfo as { version?: string }).version ?? "unknown"} (regtest pin: v0.0.10)`);
-    check("emulator deprecated keys", true, JSON.stringify((emuInfo as { deprecatedSignerPubkeys?: string[] }).deprecatedSignerPubkeys ?? []));
+    if (env.EMULATOR_URL) {
+        const legacy = await new RestEmulatorProvider(env.EMULATOR_URL).getInfo();
+        const pinned = resolveEmulatorPubkey(networks[network], env.EMULATOR_PUBKEY || undefined);
+        check("legacy signer pin", legacy.signerPubkey === pinned, legacy.signerPubkey);
+    }
 
     const tip = await fetch(`${env.ESPLORA_URL || urls.esplora}/blocks/tip/height`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.text(), (e) => `error ${e}`);
     check("esplora reachable", /^\d+$/.test(tip), `tip ${tip}`);
@@ -51,7 +50,7 @@ async function main() {
 
     const failed = checks.filter((c) => !c.ok);
     for (const c of checks) console.log(`${c.ok ? "PASS" : "FAIL"}  ${c.check}: ${c.detail}`);
-    console.log(JSON.stringify({ network, at: new Date().toISOString(), arkSigner: info.signerPubkey, emulator: emuInfo.signerPubkey, failed: failed.length }));
+    console.log(JSON.stringify({ network, at: new Date().toISOString(), arkSigner: info.signerPubkey, failed: failed.length }));
     process.exit(failed.length ? 1 : 0);
 }
 

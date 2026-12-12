@@ -1,4 +1,4 @@
-pragma arkade ^0.1.0;
+pragma arkade ^0.2.0;
 
 // Collateral of a resolved binary market. The payout vector (nYes, nNo) / denom is fixed by the
 // constructor, so every redemption against this vault pays by the same vector.
@@ -11,24 +11,24 @@ contract ResolvedVault(
 ) {
   // Burns claims and releases floor((yesBurn*nYes + noBurn*nNo) * unit / denom) sats.
   function redeem(int yesBurn, int noBurn) {
+    require(this.activeInputIndex == 0, "vault position");
     require(yesBurn >= 0 && noBurn >= 0 && yesBurn + noBurn > 0, "bad burn");
-    require(tx.assetGroups.has(yesTxid, yesGidx) || yesBurn == 0, "yes group");
-    require(!tx.assetGroups.has(yesTxid, yesGidx) || tx.assetGroups.find(yesTxid, yesGidx).delta == 0 - yesBurn, "yes delta");
-    require(tx.assetGroups.has(noTxid, noGidx) || noBurn == 0, "no group");
-    require(!tx.assetGroups.has(noTxid, noGidx) || tx.assetGroups.find(noTxid, noGidx).delta == 0 - noBurn, "no delta");
+    require(tx.assetGroups.has({ txid: yesTxid, gidx: yesGidx }) || yesBurn == 0, "yes group");
+    require(!tx.assetGroups.has({ txid: yesTxid, gidx: yesGidx }) || tx.assetGroups.lookup({ txid: yesTxid, gidx: yesGidx }).delta == 0 - yesBurn, "yes delta");
+    require(tx.assetGroups.has({ txid: noTxid, gidx: noGidx }) || noBurn == 0, "no group");
+    require(!tx.assetGroups.has({ txid: noTxid, gidx: noGidx }) || tx.assetGroups.lookup({ txid: noTxid, gidx: noGidx }).delta == 0 - noBurn, "no delta");
     int payout = (yesBurn * nYes + noBurn * nNo) * unit / denom;
-    require(tx.outputs[0].scriptPubKey == tx.input.current.scriptPubKey, "vault moved");
+    require(tx.outputs[0].script.program == tx.input.current.script.program, "vault moved");
     require(tx.outputs[0].witnessVersion == 1, "vault version");
     require(tx.outputs[0].value == tx.input.current.value - payout, "payout");
-    require(tx.outputs[0].assets.lookup(ctrlTxid, ctrlGidx) == 1, "ctrl");
+    require(tx.outputs[0].assets.lookup({ txid: ctrlTxid, gidx: ctrlGidx }) == 1, "ctrl");
     require(tx.outputs[0].assets.length == 1, "vault assets");
   }
 
   // Batch renewal: the paired intent output keeps script, value and assets.
   function renew() {
-    require(tx.version == 2, "intent only");
-    require(!tx.assetGroups.has(yesTxid, yesGidx) || tx.assetGroups.find(yesTxid, yesGidx).delta == 0, "yes minted");
-    require(!tx.assetGroups.has(noTxid, noGidx) || tx.assetGroups.find(noTxid, noGidx).delta == 0, "no minted");
-    require(this.tunnel(this.activeInputIndex - 1), "tunnel");
+    require(!tx.assetGroups.has({ txid: yesTxid, gidx: yesGidx }) || tx.assetGroups.lookup({ txid: yesTxid, gidx: yesGidx }).delta == 0, "yes minted");
+    require(!tx.assetGroups.has({ txid: noTxid, gidx: noGidx }) || tx.assetGroups.lookup({ txid: noTxid, gidx: noGidx }).delta == 0, "no minted");
+    requireRenewal();
   }
 }

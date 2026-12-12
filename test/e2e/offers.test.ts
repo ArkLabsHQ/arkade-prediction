@@ -3,7 +3,7 @@ import { networks, SingleKey } from "@arkade-os/sdk";
 import { buildArkadeTx, signInputs, submitArkadeTx, type InputSpec, type OutputSpec } from "../../src/core/arkadeTx.js";
 import { offerContract, type OfferTerms } from "../../src/core/offers.js";
 import { renewCovenantVtxos } from "../../src/core/renewal.js";
-import { arkProvider, connectArkade, emulatorProvider, expectCovenantRejection, faucet, indexerProvider, newWallet, randomP2TR, waitFor } from "./env.js";
+import { arkProvider, connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, randomP2TR, waitFor } from "./env.js";
 import { assetBalance, coinAt, createMarket, network, scriptOf, sumValue, walletInputs, walletSend, type TestWallet } from "./market.js";
 
 const CARRIER = 330n;
@@ -172,7 +172,7 @@ describe("funded standing offers", () => {
 
         // Keeper renews the vault and both live bids (assets + sats) in a single intent.
         const { commitmentTxid } = await renewCovenantVtxos(
-            { ark: arkProvider, emulator: emulatorProvider, indexer: indexerProvider, network: networks.regtest },
+            ark,
             [{ coin: vaultCoin, contract: m.vault }, { coin: eCoin, contract: E }, { coin: fCoin, contract: F }],
             SingleKey.fromRandomBytes().signerSession(),
         );

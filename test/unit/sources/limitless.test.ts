@@ -140,6 +140,42 @@ describe("limitless normalization", () => {
         expect(def.versionHash).toBe(listed.versionHash);
     });
 
+    it("finds historical preparation after Base changes its block cadence", async () => {
+        const fixture = fx.scenarios.resolvedYes;
+        const [prepared] = fixture.rpc.find((r: Exchange) => r.method === "eth_getLogs" && Array.isArray(r.result) && r.result.length).result;
+        const prepBlock = BigInt(prepared.blockNumber);
+        const prepTime = BigInt(prepared.blockTimestamp);
+        const transition = prepBlock + 100_000n;
+        const finalized = transition + 20_000_000n;
+        let historicalHeaderReads = 0;
+        const fake = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+            if (String(input).startsWith(API)) return Response.json(fixture.api[`/markets/${YES}`]);
+            const req = JSON.parse(String(init?.body));
+            const hex = (n: bigint) => `0x${n.toString(16)}`;
+            let result;
+            if (req.method === "eth_getBlockByNumber") {
+                const isFinalized = req.params[0] === "finalized";
+                const n = isFinalized ? finalized : BigInt(req.params[0]);
+                if (!isFinalized) historicalHeaderReads++;
+                const timestamp = n <= transition
+                    ? prepTime + 2n * (n - prepBlock)
+                    : prepTime + 2n * (transition - prepBlock) + (n - transition) / 4n;
+                result = { number: hex(n), timestamp: hex(timestamp), hash: prepared.blockHash, parentHash: prepared.blockHash };
+            } else {
+                const range = req.params[0];
+                expect(req.method).toBe("eth_getLogs");
+                expect(BigInt(range.toBlock) - BigInt(range.fromBlock)).toBeLessThan(1000n);
+                result = BigInt(range.fromBlock) <= prepBlock && prepBlock <= BigInt(range.toBlock) ? [prepared] : [];
+            }
+            return Response.json({ jsonrpc: "2.0", id: req.id, result });
+        };
+        const p = createLimitlessProvider({ rpcUrls: RPCS, fetch: fake as typeof fetch });
+        const market = await p.fetchMarketDefinition(YES);
+        expect(market.protocol).toMatchObject({ resolver: SAFE, questionId: prepared.topics[3] });
+        expect(historicalHeaderReads).toBeGreaterThan(0);
+        expect(historicalHeaderReads).toBeLessThanOrEqual(28);
+    });
+
     it("composes a group child's question from its group and links the group as its event", async () => {
         const m = await definition("groupChild", CHILD);
         expect(m.question).toBe("AST SpaceMobile BlueBird satellites in orbit above 25 in Q4 2026?");

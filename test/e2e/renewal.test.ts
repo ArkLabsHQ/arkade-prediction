@@ -3,7 +3,7 @@ import { Extension, Intent, SingleKey, asset, networks, withPrevTxs } from "@ark
 import { base64, hex } from "@scure/base";
 import { buildArkadeTx, submitArkadeTx } from "../../src/core/arkadeTx.js";
 import { renewCovenantVtxos } from "../../src/core/renewal.js";
-import { arkProvider, connectArkade, emulatorProvider, expectCovenantRejection, faucet, indexerProvider, newWallet, randomP2TR, waitFor } from "./env.js";
+import { arkProvider, connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, randomP2TR, waitFor } from "./env.js";
 import { coinAt, createMarket, network } from "./market.js";
 
 describe("offline covenant renewal", () => {
@@ -21,26 +21,27 @@ describe("offline covenant renewal", () => {
         ]).then((b) => submitArkadeTx(network(ark), b));
         await expectCovenantRejection(selfSend, "renew outside an intent");
 
-        // An intent that tunnels the vault anywhere else is refused by the emulator before arkd sees it.
+        // An intent that tunnels the vault anywhere else is refused by the signer.
         const renewLeaf = m.vault.vtxoScript.functionByName("renew")!;
         const [coin] = await withPrevTxs([{
             txid: m.vaultCoin.txid, vout: m.vaultCoin.vout, value: m.vaultCoin.value, tapTree: m.vault.tapTree,
-            forfeitTapLeafScript: renewLeaf.tapLeafScript, intentTapLeafScript: renewLeaf.tapLeafScript,
+            forfeitTapLeafScript: renewLeaf.tapLeafScript, proofTapLeafScript: renewLeaf.tapLeafScript,
+            operatorKeyTweaks: m.vault.vtxoScript.operatorKeyTweaks(renewLeaf),
             status: { confirmed: true }, assets: m.vaultCoin.assets,
         }], indexerProvider);
         const thief = randomP2TR();
         const message: Intent.RegisterMessage = { type: "register", onchain_output_indexes: [], valid_at: 0, expire_at: 0, cosigners_public_keys: [hex.encode(await SingleKey.fromRandomBytes().signerSession().getPublicKey())] };
         const ext = Extension.create([
             asset.Packet.create([asset.AssetGroup.create(asset.AssetId.fromString(m.assets.ctrl), null, [asset.AssetInput.create(1, 1n)], [asset.AssetOutput.create(0, 1n)], [])]),
-            (await import("@arkade-os/sdk")).EmulatorPacket.create([{ vin: 1, script: renewLeaf.arkadeScript!, witness: new Uint8Array(0) }]),
+            (await import("@arkade-os/sdk")).EmulatorPacket.create([{ vin: 1, script: renewLeaf.arkadeScript!, witness: Uint8Array.of(0) }]),
         ] as never);
         const stolen = Intent.create(message, [coin!], [{ script: thief, amount: BigInt(m.vaultCoin.value) }, ext.txOut()]);
-        await expectCovenantRejection(emulatorProvider.submitIntent({ proof: base64.encode(stolen.toPSBT()), message }), "intent redirects vault");
+        await expectCovenantRejection(arkProvider.registerIntent({ proof: base64.encode(stolen.toPSBT()), message }), "intent redirects vault");
 
         // Keeper renewal: only a throwaway musig session key, never the creator's or any holder's key.
         const keeperSession = SingleKey.fromRandomBytes().signerSession();
         const { commitmentTxid } = await renewCovenantVtxos(
-            { ark: arkProvider, emulator: emulatorProvider, indexer: indexerProvider, network: networks.regtest },
+            ark,
             [{ coin: m.vaultCoin, contract: m.vault }],
             keeperSession,
         );

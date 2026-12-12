@@ -125,8 +125,14 @@ export async function registerCustomMarket(d: Deps, req: CreateMarketRequest): P
         throw new HttpError(400, "oracle-set", (err as Error).message);
     }
 
-    const terms = termsFromJson(req.terms);
+    let terms: VaultTerms;
+    try {
+        terms = termsFromJson(req.terms);
+    } catch {
+        throw new HttpError(400, "terms", "unsupported or malformed vault terms");
+    }
     const expected = bindingOf({
+        vaultVersion: terms.vaultVersion,
         network: d.cfg.APM_NETWORK, arkSigner: d.net.ark.serverKey, emulatorSigner: d.net.ark.emulatorKey!,
         marketId: req.marketId, definition, unitSats: terms.unitSats, assets: terms.assets,
         oracleKeys: slots, oracleThreshold: req.oracle.threshold, oracleEpoch: 1,

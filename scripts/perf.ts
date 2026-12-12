@@ -1,4 +1,4 @@
-// Measures this application on this machine. Usage: node --import tsx scripts/perf.ts (app on :37400, regtest up).
+// Usage: node --import tsx scripts/perf.ts (regtest app up).
 import "../src/node/eventsource.js";
 import { cpus, totalmem, platform, release } from "node:os";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { faucetTrader, registeredMarket } from "../test/e2e/flows.js";
 import { network } from "../test/e2e/market.js";
 import type { TestServer } from "../test/e2e/server.js";
 
-const base = process.env.APM_URL ?? "http://127.0.0.1:37400";
+const base = process.env.APM_URL ?? "http://127.0.0.1:41900";
 const adminBase = process.env.APM_ADMIN_URL ?? "http://127.0.0.1:37499";
 const api: TestServer["api"] = async (path, init = {}) => {
     const headers = new Headers(init.headers);
@@ -56,7 +56,7 @@ async function main() {
         },
     };
     const net = network(ark);
-    const emulator = { submitTx: async (a: string, c: string[]) => { const s = performance.now(); try { return await net.emulator.submitTx(a, c); } finally { timings.emulatorSubmit.push(performance.now() - s); } } };
+    const emulator = net.emulator && { submitTx: async (a: string, c: string[]) => { const s = performance.now(); try { return await net.emulator!.submitTx(a, c); } finally { timings.emulatorSubmit.push(performance.now() - s); } } };
     const arkSub = {
         finalizeTx: net.ark.finalizeTx.bind(net.ark),
         submitTx: async (a: string, c: string[]) => { const s = performance.now(); try { return await net.ark.submitTx(a, c); } finally { timings.arkdSubmit.push(performance.now() - s); } },

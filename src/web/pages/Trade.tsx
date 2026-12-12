@@ -1,19 +1,28 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode, type Ref } from "react";
 import { CARRIER_SATS, mergeSets, mintSets, redeemAll } from "../../core/actions.js";
 import { MIN_BET_SATS, minFillFor, offerTooSmall, type Side } from "../../core/offers.js";
 import { BINARY_VECTORS, redemptionPayout, type BinaryOutcome } from "../../core/payout.js";
 import type { BoxJson, CertificateJson, MarketJson, OfferJson, Outcome } from "../../shared/api.js";
-import { api, refreshOffers } from "../api.js";
+import { api, enc, refreshOffers } from "../api.js";
 import {
     cancelFresh, ensureBox, fillWithRetry, logged, oracleKeyFor, postOrder, resolveAsOracle, sendCertificate, type Chain, type Session,
 } from "../chain.js";
 import { useApp } from "../ctx.js";
 import { fillable, planFill, type Plan } from "../fills.js";
+import { WalletGate } from "../Flow.js";
 import { count, fromUnix, n, pct, sats, short, when } from "../format.js";
-import { ActionStatus, Loading, LockedNotice, Panel, Time, Txid, outcomeName, useAction, useAsync } from "../ui.js";
+import { canTradeMarket } from "../marketStatus.js";
+import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction, useAsync } from "../ui.js";
 import { verifiedTerms } from "../verify.js";
+import "../trading.css";
 
 const VERIFYING = "Verifying the market against the Arkade indexer";
+
+async function requireTrading(m: MarketJson): Promise<void> {
+    if (!canTradeMarket(m, Date.now())) throw new Error("Trading is unavailable on this market.");
+    const latest = await api<MarketJson>(`/api/markets/${enc(m.id)}`);
+    if (!canTradeMarket(latest, Date.now())) throw new Error("Trading is unavailable on this market.");
+}
 
 interface Live {
     m: MarketJson;
@@ -22,23 +31,69 @@ interface Live {
     onChanged(): void;
 }
 
-export function TradePanels({ m, offers, onChanged }: { m: MarketJson; offers?: OfferJson[]; onChanged(): void }) {
+export interface TradeChoice {
+    outcome: Outcome;
+    side: Side;
+}
+
+interface TradeProps {
+    m: MarketJson;
+    offers?: OfferJson[];
+    offersError?: unknown;
+    retryOffers(): void;
+    trading: boolean;
+    now: number;
+    choice: TradeChoice;
+    onChoice(choice: TradeChoice): void;
+    onChanged(): void;
+}
+
+export function TradePanels({ m, offers, offersError, retryOffers, trading, now, choice, onChoice, onChanged }: TradeProps) {
     const { chain, session } = useApp();
-    if (!m.terms) return <Panel title="Place a bet"><p className="state">Betting isn't open on this market yet: its bitcoin hasn't been locked in.</p></Panel>;
-    if (!chain || !session) return <Panel title="Place a bet"><LockedNotice what="place a bet" /></Panel>;
-    const open = m.vault.phase === "open" && m.status !== "failed";
-    const trading = open && m.status !== "halted";
+    const [orderSeed, setOrderSeed] = useState<TradeChoice | null>(null);
+    const orderPanel = useRef<HTMLDetailsElement>(null);
+    if (!m.terms) return null;
+    if (!chain || !session) return (
+        <Panel title={trading ? "Place a bet" : "Your bets"} className="trade-surface trade-locked">
+            <WalletGate action={trading ? choice.side === "buy" ? "place a bet" : "cash out" : "view your bets and orders"} />
+        </Panel>
+    );
+    const unsettled = m.vault.phase === "open" && !["activating", "failed", "hidden", "resolved"].includes(m.status);
     const live: Live = { m, chain, session, onChanged };
+    const customPrice = () => {
+        setOrderSeed(choice);
+        requestAnimationFrame(() => {
+            if (!orderPanel.current) return;
+            orderPanel.current.open = true;
+            orderPanel.current.querySelector("summary")?.focus({ preventScroll: true });
+            orderPanel.current.scrollIntoView({ block: "nearest" });
+        });
+    };
     return (
         <>
-            {trading && <Ticket {...live} offers={offers} />}
-            {open && !trading && <Panel title="Place a bet"><p className="state">Betting is paused until the market closes. You can still cancel your orders, or merge pairs under Advanced.</p></Panel>}
+            <Ticket {...live} offers={offers} offersError={offersError} retryOffers={retryOffers}
+                choice={choice} onChoice={onChoice} onCustomPrice={customPrice} trading={trading} now={now} />
             <Position {...live} />
-            {open && <Sets {...live} halted={!trading} />}
-            {trading && <OrderForm {...live} />}
-            <MyOrders {...live} offers={offers} />
-            {open && oracleKeyFor(session, m) && <Resolve {...live} />}
+            <MyOrders {...live} offers={offers} trading={trading} />
+            {trading && <OrderForm key={orderSeed ? `${orderSeed.side}:${orderSeed.outcome}` : "order"} {...live}
+                initialChoice={orderSeed ?? choice} disclosureRef={orderPanel} />}
+            {unsettled && <Sets {...live} trading={trading} />}
+            {unsettled && oracleKeyFor(session, m) && <Resolve {...live} now={now} />}
         </>
+    );
+}
+
+function TradeDisclosure({ id, title, children, elementRef }: {
+    id?: string;
+    title: ReactNode;
+    children: ReactNode;
+    elementRef?: Ref<HTMLDetailsElement>;
+}) {
+    return (
+        <details ref={elementRef} id={id} className="trade-disclosure">
+            <summary>{title}</summary>
+            <div className="trade-disclosure-body">{children}</div>
+        </details>
     );
 }
 
@@ -58,47 +113,63 @@ function Seg<T extends string>(props: { name: string; value: T; options: readonl
 const outcomeOptions = (m: MarketJson) => [["yes", m.outcomes[0]], ["no", m.outcomes[1]]] as const;
 const assetOf = (m: MarketJson, o: Outcome) => (o === "yes" ? m.terms!.assets.yes : m.terms!.assets.no);
 
-function Ticket({ m, chain, session, onChanged, offers }: Live & { offers?: OfferJson[] }) {
-    const { config, holdings, refreshHoldings } = useApp();
+function Ticket({ m, chain, session, onChanged, offers, offersError, retryOffers, choice, onChoice, onCustomPrice, trading, now }: Live &
+    Pick<TradeProps, "offers" | "offersError" | "retryOffers" | "choice" | "onChoice" | "trading" | "now"> & { onCustomPrice(): void }) {
+    const { config, holdings, holdingsError, refreshHoldings } = useApp();
     const unit = BigInt(m.terms!.unitSats);
-    const [side, setSide] = useState<Side>("buy");
-    const [outcome, setOutcome] = useState<Outcome>(() => (new URLSearchParams(location.search).get("o") === "no" ? "no" : "yes"));
+    const { outcome, side } = choice;
     const [qtyText, setQtyText] = useState("1");
-    const [boundText, setBoundText] = useState<string | null>(null);
-    const [autoClaim, setAutoClaim] = useState(false);
+    const [limit, setLimit] = useState<{ selection: string; value: string } | null>(null);
+    const [autoClaim, setAutoClaim] = useState(config.autoClaim === true && m.terms?.vaultVersion === 3);
     const act = useAction();
+    if (!trading) return act.busy || act.error || act.done ? (
+        <Panel title="Trade receipt" className="trade-surface">
+            <ActionStatus s={act} />
+            {act.error && <Link to="/portfolio">Review pending transactions</Link>}
+        </Panel>
+    ) : null;
+    const selection = `${side}:${outcome}:${qtyText}`;
+    const boundText = limit?.selection === selection ? limit.value : null;
     const label = m.outcomes[outcome === "yes" ? 0 : 1];
     const qty = count(qtyText);
-    // The asset decides what a fill delivers; the server's outcome label is presentation only.
-    const book = (offers ?? []).filter((o) => o.terms.assetId === assetOf(m, outcome));
-    const plan = offers && qty ? planFill(book, side, qty, Math.floor(Date.now() / 1000), session.script) : null;
+    const asset = assetOf(m, outcome);
+    const book = (offers ?? []).filter((order) => order.terms.assetId === asset);
+    const nowUnix = Math.floor(now / 1000);
+    const chosenOfferSide = side === "buy" ? "sell" : "buy";
+    const fillableOrders = (offers ?? []).filter((order) => order.terms.side === chosenOfferSide && fillable(order, nowUnix, session.script));
+    const resting = fillableOrders.filter((order) => order.terms.assetId === asset);
+    const otherAvailable = fillableOrders.some((order) => order.terms.assetId === assetOf(m, outcome === "yes" ? "no" : "yes"));
+    const plan = offers && !offersError && qty ? planFill(book, side, qty, nowUnix, session.script) : null;
     const bound = boundText === null ? plan?.notional ?? null : count(boundText);
-    const held = holdings?.assets.get(assetOf(m, outcome)) ?? 0n;
-    const boxed = side === "buy" && autoClaim;
-    const carriers = boxed ? 2n * CARRIER_SATS : CARRIER_SATS;
-
-    const nowUnix = Math.floor(Date.now() / 1000);
-    const resting = book.filter((o) => o.terms.side === (side === "buy" ? "sell" : "buy") && fillable(o, nowUnix, session.script));
-    const otherAsks = (offers ?? []).some((o) => o.terms.assetId === assetOf(m, outcome === "yes" ? "no" : "yes") && o.terms.side === "sell" && fillable(o, nowUnix, session.script));
-    // Smallest size the book fills, when the one entered falls under the 330-sat minimum or an offer's min fill.
+    const held = holdings?.assets.get(asset) ?? 0n;
+    const supportsAutoClaim = config.autoClaim !== false;
+    const boxed = side === "buy" && supportsAutoClaim && autoClaim;
+    const deposit = boxed ? CARRIER_SATS : 0n;
+    const requiredSats = plan ? plan.notional + CARRIER_SATS + deposit : 0n;
+    const needsFunds = side === "buy" && holdings && holdings.plainSats < requiredSats;
     const minShares = plan && plan.legs.length === 0 && resting.length > 0 && qty
         ? Array.from({ length: 400 }, (_, i) => qty + BigInt(i + 1)).find((q) => planFill(book, side, q, nowUnix, session.script).qty === q) ?? null
         : null;
 
-    const minimum = side === "buy" ? "Minimum bet" : "Minimum cash-out";
     let blocker: string | null = null;
-    if (!offers) blocker = "Loading prices";
-    else if (!qty) blocker = "Enter a whole number of shares";
-    else if (resting.length === 0 && side === "buy" && otherAsks) blocker = `${label} is sold out: everyone has been betting it. Set your own price below; it fills when someone takes the other side.`;
-    else if (resting.length === 0) blocker = `No one is ${side === "buy" ? "offering" : "buying"} ${label} right now. The house stops quoting once an event starts; set your own price below instead.`;
-    else if (!plan || plan.legs.length === 0) blocker = minShares ? `${minimum} is ${sats(MIN_BET_SATS)}: ${n(minShares)} shares at this price` : "No one is matching this many shares right now";
-    else if (plan.qty < qty) blocker = `Only ${n(plan.qty)} of ${n(qty)} shares are available right now (${n(plan.depth)} on offer, some only in bigger chunks)`;
-    else if (plan.notional < MIN_BET_SATS) blocker = `${minimum} is ${sats(MIN_BET_SATS)}; this one is ${sats(plan.notional)}`;
-    else if (bound === null) blocker = `Enter a valid ${side === "buy" ? "max spend" : "lowest payout"}`;
-    else if (side === "buy" ? plan.notional > bound : plan.notional < bound) blocker = side === "buy" ? "This bet costs more than your max spend" : "This cash-out pays less than your lowest payout";
-    else if (side === "buy" && holdings && holdings.plainSats < plan.notional + carriers) {
-        blocker = `You need ${sats(plan.notional + carriers)}: your bet plus ${carriers === CARRIER_SATS ? "" : "2 × "}${CARRIER_SATS} sats held with your shares (the minimum any coin needs). You have ${sats(holdings.plainSats)}`;
-    } else if (side === "sell" && held < qty) blocker = `You only have ${n(held)} ${label} shares`;
+    if (offersError) blocker = "Live prices are unavailable.";
+    else if (!offers) blocker = "Loading prices…";
+    else if (!qty) blocker = "Enter a whole number greater than zero.";
+    else if (side === "sell" && holdings && held === 0n) blocker = `You have no ${label} shares in your wallet to cash out.`;
+    else if (!resting.length) blocker = side === "buy"
+        ? otherAvailable ? `${label} is sold out for now.` : `No one is offering ${label} right now.`
+        : `No one is buying ${label} right now.`;
+    else if (!plan || !plan.legs.length) blocker = minShares
+        ? `At this price, the smallest trade is ${n(minShares)} shares.`
+        : "There are no fills for this share count.";
+    else if (plan.qty < qty) blocker = `Only ${n(plan.qty)} of ${n(qty)} shares can trade at current prices.`;
+    else if (plan.notional < MIN_BET_SATS) blocker = `The minimum trade is ${sats(MIN_BET_SATS)}.`;
+    else if (bound === null || (side === "buy" && bound === 0n)) blocker = `Enter a valid ${side === "buy" ? "maximum price" : "minimum payout"}.`;
+    else if (side === "buy" ? plan.notional > bound : plan.notional < bound) blocker = side === "buy" ? "The share cost is above your limit." : "The cash-out amount is below your limit.";
+    else if (holdingsError) blocker = "Wallet balance is unavailable.";
+    else if (!holdings) blocker = "Checking your wallet balance…";
+    else if (needsFunds) blocker = `You have ${sats(holdings.plainSats)} available. This trade needs ${sats(requiredSats)}, including wallet change.`;
+    else if (side === "sell" && held < qty) blocker = `You have ${n(held)} ${label} shares available.`;
 
     const submit = () => act.run(async (step) => {
         step(VERIFYING);
@@ -108,6 +179,7 @@ function Ticket({ m, chain, session, onChanged, offers }: Live & { offers?: Offe
             step("Setting up automatic payout");
             receiveScript = await ensureBox(chain, session, m, terms);
         }
+        await requireTrading(m);
         step(side === "buy" ? "Placing your bet" : "Cashing out");
         const r = await logged(chain, session,
             { kind: side, label: `${side === "buy" ? "Bet on" : "Cash out"} ${qty} ${label}${boxed ? " (paid automatically)" : ""}`, marketId: m.id, outcome, qty: String(qty) },
@@ -117,79 +189,127 @@ function Ticket({ m, chain, session, onChanged, offers }: Live & { offers?: Offe
         await refreshOffers(r.touched);
         onChanged();
         void refreshHoldings();
-        setBoundText(null);
+        setLimit(null);
         return (
-            <>
-                {side === "buy" ? "Bet placed:" : "Cashed out"} {n(r.qty)} {label} shares for {sats(r.notional)}{boxed ? ", paid out automatically when the market resolves" : ""}
-                {r.retried ? " (a price changed while you were betting, so we re-checked it)" : ""}. <Txid txid={r.txid} />
-            </>
+            <div className="trade-receipt">
+                <strong>{side === "buy" ? "Bet placed:" : "Cashed out"} {n(r.qty)} {label} {r.qty === 1n ? "share" : "shares"} for {sats(r.notional)}.</strong>
+                <span>{boxed ? "Payout and deposit return to this wallet after settlement." : side === "buy" ? "Your shares are in this wallet." : "The proceeds are in this wallet."}</span>
+                {r.retried && <span>The price moved and the trade stayed within your limit.</span>}
+                <details><summary>Transaction receipt</summary><Txid txid={r.txid} /></details>
+            </div>
         );
     });
 
-    const resetBound = () => setBoundText(null);
+    const noPrice = !!offers && !offersError && resting.length === 0 && (side === "buy" || held > 0n);
+    const fullPlan = plan && plan.qty === qty && plan.qty > 0n;
+    const submitLabel = fullPlan && qty && !blocker
+        ? side === "buy" ? `Bet on ${label}: ${n(qty)} shares for ${sats(plan.notional)}` : `Cash out ${n(qty)} ${label} shares for ${sats(plan.notional)}`
+        : side === "buy" ? `Bet on ${label}` : "Cash out";
+    const prices = Object.fromEntries(outcomeOptions(m).map(([v]) => {
+        const orders = fillableOrders.filter((order) => order.terms.assetId === assetOf(m, v));
+        const values = orders.map((o) => BigInt(o.terms.priceSats));
+        return [v, values.length ? values.reduce((a, b) => side === "buy" ? (a < b ? a : b) : (a > b ? a : b)) : null];
+    }));
     return (
-        <Panel title="Place a bet" className="ticket">
-            <Seg name="Side" value={side} options={[["buy", "Bet"], ["sell", "Cash out"]] as const} onChange={(v) => { setSide(v); resetBound(); }} />
-            <Seg name="Outcome" value={outcome} options={outcomeOptions(m)} onChange={(v) => { setOutcome(v); resetBound(); }} />
-            <label className="field">
-                <span>Shares</span>
-                <input inputMode="numeric" autoComplete="off" value={qtyText} onChange={(e) => { setQtyText(e.target.value); resetBound(); }} />
-                <small className="muted">Each share pays {sats(unit)} if you're right, 0 if not. Price = the crowd's odds.</small>
-            </label>
-            {plan && plan.legs.length > 0 && <Preview plan={plan} side={side} unit={unit} label={label} />}
-            <label className="field">
-                <span>{side === "buy" ? "Max spend (sats)" : "Lowest payout you'll take (sats)"}</span>
-                <input inputMode="numeric" autoComplete="off" value={boundText ?? plan?.notional.toString() ?? ""} onChange={(e) => setBoundText(e.target.value)} />
-                <small className="muted">
-                    {boundText === null
-                        ? side === "buy" ? "Set to the cost shown. Raise it a little in case prices move." : "Set to the payout shown. Lower it a little in case prices move."
-                        : <button type="button" className="linklike" onClick={resetBound}>Reset to the price shown</button>}
-                </small>
-            </label>
-            {side === "buy" && (
-                <label className="check">
-                    <input type="checkbox" checked={autoClaim} onChange={(e) => setAutoClaim(e.target.checked)} />
-                    <span>
-                        Get paid automatically
-                        <small className="muted block">Your shares go into a box that can only ever pay this wallet; we trigger the payout when the market resolves, even if you never come back. The box holds {CARRIER_SATS} sats (the minimum any coin needs), returned with your winnings. To cash out early, withdraw from Your bets first.</small>
-                    </span>
-                </label>
-            )}
-            {Date.parse(m.closeAt) <= Date.now() && <p className="notice warn">This market has closed. The result may already be known, and open orders can still be matched.</p>}
-            {blocker && <p className="hint">{blocker}{minShares && !(plan?.legs.length) ? <> <button type="button" className="btn small" onClick={() => setQtyText(minShares.toString())}>Use {n(minShares)}</button></> : null}</p>}
-            <button type="button" className={`btn wide ${side}`} disabled={!!blocker || act.busy} onClick={() => void submit()}>
-                {plan && qty && !blocker
-                    ? side === "buy" ? `Bet on ${label}: ${n(qty)} shares for ${sats(plan.notional)}` : `Cash out ${n(qty)} ${label} shares for ${sats(plan.notional)}`
-                    : side === "buy" ? `Bet on ${label}` : "Cash out"}
-            </button>
+        <Panel title={side === "buy" ? "Place a bet" : "Cash out"} className={`trade-surface trade-ticket trade-${outcome}`}>
+            <fieldset className="trade-inputs" disabled={act.busy}>
+                <Seg name="Side" value={side} options={[["buy", "Bet"], ["sell", "Cash out"]] as const}
+                    onChange={(v) => { setLimit(null); onChoice({ outcome, side: v }); }} />
+                <div className="trade-outcomes" role="radiogroup" aria-label="Outcome">
+                    {outcomeOptions(m).map(([v, name]) => (
+                        <label key={v} className={`trade-outcome trade-${v}`} data-selected={outcome === v}>
+                            <input type="radio" name="Outcome" aria-label={name} value={v} checked={outcome === v}
+                                onChange={() => { setLimit(null); onChoice({ side, outcome: v }); }} />
+                            <span>{name}</span>
+                            <small>{!offers || !!offersError ? "—" : prices[v] === null || prices[v] === undefined ? "No offer" : `${sats(prices[v])} / share`}</small>
+                        </label>
+                    ))}
+                </div>
+                <div className="trade-quantity">
+                    <label className="field">
+                        <span>Shares</span>
+                        <input inputMode="numeric" autoComplete="off" maxLength={15} value={qtyText}
+                            onChange={(e) => { setQtyText(e.target.value); setLimit(null); }} />
+                    </label>
+                    <div className="trade-stepper">
+                        <button type="button" className="btn" aria-label="Fewer shares" disabled={!qty || qty <= 1n}
+                            onClick={() => { setQtyText(String(qty! - 1n)); setLimit(null); }}>−</button>
+                        <button type="button" className="btn" aria-label="More shares" disabled={qty === 999_999_999_999_999n}
+                            onClick={() => { setQtyText(String((qty ?? 0n) + 1n)); setLimit(null); }}>+</button>
+                    </div>
+                </div>
+                {side === "buy" && supportsAutoClaim && (
+                    <label className="trade-autopay">
+                        <input type="checkbox" checked={autoClaim} aria-label="Get paid automatically"
+                            onChange={(e) => setAutoClaim(e.target.checked)} />
+                        <span>
+                            <strong>Get paid automatically</strong>
+                            <small>Your wallet receives the payout while you are offline. The refundable deposit of {sats(CARRIER_SATS)} comes back at settlement even if you lose.</small>
+                        </span>
+                    </label>
+                )}
+                {fullPlan ? <Preview plan={plan} side={side} unit={unit} label={label} deposit={deposit} />
+                    : side === "buy" && <p className="trade-caption">Each winning share pays {sats(unit)}.</p>}
+                {fullPlan && (
+                    <TradeDisclosure title="Price protection">
+                        <label className="field">
+                            <span>{side === "buy" ? "Max spend (sats)" : "Lowest payout you'll take (sats)"}</span>
+                            <input inputMode="numeric" autoComplete="off" value={boundText ?? plan.notional.toString()}
+                                onChange={(e) => setLimit({ selection, value: e.target.value })} />
+                        </label>
+                        <small className="muted">{side === "buy" ? "Maximum share cost, before any refundable deposit." : "Minimum amount you will accept for these shares."}</small>
+                        {boundText !== null && <button type="button" className="linklike" onClick={() => setLimit(null)}>Reset to quoted price</button>}
+                    </TradeDisclosure>
+                )}
+                {blocker && (
+                    <div className="trade-blocker" aria-live="polite">
+                        <span>{blocker}</span>
+                        {minShares && !plan?.legs.length && <button type="button" className="linklike" onClick={() => { setQtyText(String(minShares)); setLimit(null); }}>Use {n(minShares)} shares</button>}
+                        {!!offersError && <button type="button" className="linklike" onClick={retryOffers}>Retry prices</button>}
+                        {!!holdingsError && !offersError && <button type="button" className="linklike" onClick={() => void refreshHoldings()}>Refresh balance</button>}
+                        {!!needsFunds && !!fullPlan && <Link to={`/wallet?returnTo=${enc(location.pathname + location.search)}`}>Add sats</Link>}
+                        {noPrice && <button type="button" className="linklike" aria-controls="custom-price" onClick={onCustomPrice}>Open custom order</button>}
+                    </div>
+                )}
+                <button type="button" className="btn wide trade-action" disabled={!!blocker || act.busy} onClick={() => void submit()}>
+                    {act.busy ? "Submitting…" : submitLabel}
+                </button>
+                {holdings && <p className="trade-caption">
+                    {side === "buy" ? `${sats(holdings.plainSats)} available · Keep ${sats(CARRIER_SATS)} for change` : `${n(held)} ${label} shares in wallet`}
+                </p>}
+            </fieldset>
             <ActionStatus s={act} />
+            {act.error && <Link to="/portfolio">Review pending transactions</Link>}
         </Panel>
     );
 }
 
-function Preview({ plan, side, unit, label }: { plan: Plan; side: Side; unit: bigint; label: string }) {
+function Preview({ plan, side, unit, label, deposit }: { plan: Plan; side: Side; unit: bigint; label: string; deposit: bigint }) {
     const avg10 = (plan.notional * 10n) / plan.qty;
     return (
-        <div className="preview">
-            <table className="data compact">
-                <thead><tr><th scope="col" className="num">Price</th><th scope="col" className="num">Shares</th><th scope="col" className="num">Sats</th></tr></thead>
-                <tbody>
-                    {plan.legs.map((l) => (
-                        <tr key={l.offer.id}>
-                            <td className="num">{n(l.price)} <span className="muted">{pct(l.price, unit)}</span></td>
-                            <td className="num">{n(l.qty)}</td>
-                            <td className="num">{n(l.qty * l.price)}</td>
-                        </tr>
-                    ))}
-                </tbody>
-            </table>
-            <dl className="kv tight">
-                <dt>{side === "buy" ? "You pay" : "You get"}</dt><dd className="strong">{sats(plan.notional)}</dd>
-                <dt>Average price</dt><dd>{`${avg10 / 10n}.${avg10 % 10n}`} sats per share ({pct(plan.notional / plan.qty, unit)} chance)</dd>
-                {side === "buy"
-                    ? <><dt>If {label} wins</dt><dd>you collect {sats(plan.qty * unit)}</dd></>
-                    : <><dt>You give up</dt><dd>{n(plan.qty)} {label} shares</dd></>}
+        <div className="trade-preview">
+            <dl className="trade-totals">
+                {side === "buy" && <>
+                    <div><dt>Share cost</dt><dd>{sats(plan.notional)}</dd></div>
+                    {deposit > 0n && <div><dt>Refundable deposit</dt><dd>{sats(deposit)}</dd></div>}
+                    <div><dt>If {label} wins</dt><dd>{sats(plan.qty * unit)}</dd></div>
+                </>}
+                {side === "sell" && <div><dt>Shares sold</dt><dd>{n(plan.qty)} {label}</dd></div>}
+                <div className="trade-total"><dt>{side === "buy" ? "Total today" : "You receive"}</dt><dd>{sats(plan.notional + deposit)}</dd></div>
             </dl>
+            <details className="trade-breakdown">
+                <summary>Price breakdown · {avg10 / 10n}.{avg10 % 10n} sats per share</summary>
+                <div className="table-wrap">
+                    <table className="data compact">
+                        <thead><tr><th scope="col" className="num">Unit price</th><th scope="col" className="num">Shares</th><th scope="col" className="num">Sats</th></tr></thead>
+                        <tbody>{plan.legs.map((l) => (
+                            <tr key={l.offer.id}>
+                                <td className="num">{n(l.price)}</td><td className="num">{n(l.qty)}</td><td className="num">{n(l.qty * l.price)}</td>
+                            </tr>
+                        ))}</tbody>
+                    </table>
+                </div>
+            </details>
         </div>
     );
 }
@@ -204,62 +324,56 @@ function Position({ m, chain, session, onChanged }: Live) {
     const boxes = useAsync(() => api<{ boxes: BoxJson[] }>(`/api/boxes?ownerScript=${session.script}`).then((r) => r.boxes.filter((b) => b.marketId === m.id)), [session.script, m]);
     const boxYes = boxShares(boxes.data ?? [], t.assets.yes);
     const boxNo = boxShares(boxes.data ?? [], t.assets.no);
-    const boxLine = boxYes + boxNo > 0n && (
-        <p className="small">
-            Paid automatically: {n(boxYes)} {m.outcomes[0]} and {n(boxNo)} {m.outcomes[1]} shares. When the market resolves, any winnings go straight to this wallet.
-        </p>
-    );
-    if (!holdings) return <Panel title="Your bets">{holdingsError ? <p className="error">{holdingsError}</p> : <Loading what="balances" />}{boxLine}</Panel>;
-    const yes = holdings.assets.get(t.assets.yes) ?? 0n;
-    const no = holdings.assets.get(t.assets.no) ?? 0n;
+    const yes = holdings?.assets.get(t.assets.yes) ?? 0n;
+    const no = holdings?.assets.get(t.assets.no) ?? 0n;
     const outcome = m.vault.phase === "resolved" ? m.vault.outcome : null;
     const payout = outcome ? redemptionPayout([yes, no], BINARY_VECTORS[outcome], BigInt(t.unitSats)) : 0n;
+    const hasShares = yes > 0n || no > 0n;
+    const hasBox = boxYes > 0n || boxNo > 0n;
+    const claimed = !boxes.error && boxes.data?.some((box) => box.status === "claimed");
     const redeem = (o: BinaryOutcome) => act.run(async (step) => {
         step(VERIFYING);
         const terms = await verifiedTerms(chain, config, m);
-        step("Collecting your winnings");
+        step(payout > 0n ? "Collecting your payout" : "Clearing shares");
         const r = await logged(chain, session, { kind: "redeem", label: `Collect winnings: ${m.question.slice(0, 60)}`, marketId: m.id, outcome: o },
             (ctx) => redeemAll(ctx, session.party, terms, o),
             (r) => ({ sats: r.payout.toString(), qty: String(r.yesBurn + r.noBurn) }));
         void refreshHoldings();
         onChanged();
-        return <>Collected {sats(r.payout)} for {n(r.yesBurn)} {m.outcomes[0]} and {n(r.noBurn)} {m.outcomes[1]} shares. <Txid txid={r.txid} /></>;
+        return <>Collected {sats(r.payout)} for {n(r.yesBurn + r.noBurn)} shares. <details><summary>Transaction receipt</summary><Txid txid={r.txid} /></details></>;
     });
     return (
-        <Panel title="Your bets">
-            {boxLine}
-            {yes === 0n && no === 0n ? <p className="state">You have no bets in your wallet on this market.</p> : (
-                <table className="data compact">
-                    <thead><tr><th scope="col">Outcome</th><th scope="col" className="num">Shares</th><th scope="col" className="num">Cash-out price</th><th scope="col" className="num">Cash-out value (sats)</th></tr></thead>
-                    <tbody>
-                        {([["yes", yes], ["no", no]] as const).map(([o, qty], i) => {
-                            const bid = m.book[o].bid;
-                            return (
-                                <tr key={o}>
-                                    <td>{m.outcomes[i]}</td>
-                                    <td className="num">{n(qty)}</td>
-                                    <td className="num">{bid ? n(bid) : "—"}</td>
-                                    <td className="num">{bid ? n(qty * BigInt(bid)) : "no buyers"}</td>
-                                </tr>
-                            );
-                        })}
-                    </tbody>
-                </table>
-            )}
-            {outcome && (yes > 0n || no > 0n) && (
-                <>
-                    <p>Result: {outcomeName(m, outcome)}. Your winnings: <strong>{sats(payout)}</strong>.</p>
-                    <button type="button" className="btn primary wide" disabled={act.busy} onClick={() => void redeem(outcome)}>
+        <Panel title="Your bets" className="trade-surface trade-position">
+            {holdingsError ? <ErrorBox error={holdingsError} onRetry={() => void refreshHoldings()} /> : !holdings ? <Loading what="wallet balance" /> : hasShares ? (
+                <dl className="trade-holdings" aria-label="Shares in your wallet">
+                    {outcomeOptions(m).map(([v, label]) => (
+                        <div key={v} className={`trade-${v}`}><dt>{label}</dt><dd>{n(v === "yes" ? yes : no)} <span>shares in wallet</span></dd></div>
+                    ))}
+                </dl>
+            ) : !hasBox && !claimed && !boxes.loading && !boxes.error ? <p className="trade-caption">No shares held in this wallet for this market.</p> : null}
+            {!!boxes.error ? <ErrorBox error={boxes.error} onRetry={boxes.reload} /> : hasBox ? (
+                <div className="trade-automatic">
+                    <div className="trade-state"><span className="trade-state-dot" aria-hidden="true" /><strong>{outcome ? "Automatic payout pending" : "Automatic payout on"}</strong></div>
+                    <p>{[boxYes > 0n ? `${n(boxYes)} ${m.outcomes[0]}` : null, boxNo > 0n ? `${n(boxNo)} ${m.outcomes[1]}` : null].filter(Boolean).join(" and ")} held for settlement.</p>
+                    <Link to="/portfolio">{outcome ? "View payout status in Portfolio" : "Manage or withdraw shares in Portfolio"}</Link>
+                </div>
+            ) : claimed && <div className="trade-automatic"><strong>Automatic payout sent</strong><Link to="/portfolio">View wallet balance</Link></div>}
+            {outcome && hasShares && (
+                <div className="trade-payout">
+                    <div><span>Wallet payout</span><strong>{sats(payout)}</strong></div>
+                    <p>{outcome === "invalid" ? "Both outcomes pay half the usual payout." : payout > 0n ? `${outcomeName(m, outcome)} was the winning outcome.` : "These shares did not win."}</p>
+                    <button type="button" className={`btn wide ${payout > 0n ? "trade-action" : "ghost"}`}
+                        disabled={act.busy || !!holdingsError} onClick={() => void redeem(outcome)}>
                         {payout > 0n ? `Collect ${sats(payout)} winnings` : "Clear losing shares (pays 0 sats)"}
                     </button>
-                </>
+                </div>
             )}
             <ActionStatus s={act} />
         </Panel>
     );
 }
 
-function Sets({ m, chain, session, onChanged, halted }: Live & { halted: boolean }) {
+function Sets({ m, chain, session, onChanged, trading }: Live & { trading: boolean }) {
     const { config, holdings, refreshHoldings } = useApp();
     const t = m.terms!;
     const unit = BigInt(t.unitSats);
@@ -269,7 +383,7 @@ function Sets({ m, chain, session, onChanged, halted }: Live & { halted: boolean
     const yes = holdings?.assets.get(t.assets.yes) ?? 0n;
     const no = holdings?.assets.get(t.assets.no) ?? 0n;
     const room = m.vault.valueSats ? (BigInt(t.capSats) - BigInt(m.vault.valueSats)) / unit : null;
-    const mintBlock = halted ? "betting is paused until the market closes"
+    const mintBlock = !trading ? "minting is available while trading is open"
         : !k ? "enter a whole number of pairs"
         : room !== null && k > room ? `this market has room for ${n(room)} more pairs`
         : holdings && holdings.plainSats < k * unit + CARRIER_SATS ? `you need ${sats(k * unit + CARRIER_SATS)} in your balance` : null;
@@ -277,6 +391,7 @@ function Sets({ m, chain, session, onChanged, halted }: Live & { halted: boolean
     const run = (kind: "mint" | "merge") => act.run(async (step) => {
         step(VERIFYING);
         const terms = await verifiedTerms(chain, config, m);
+        if (kind === "mint") await requireTrading(m);
         step(kind === "mint" ? "Minting pairs" : "Merging pairs");
         const r = await logged(chain, session, { kind, label: `${kind === "mint" ? "Mint" : "Merge"} ${k} pairs`, marketId: m.id, qty: String(k), sats: String(k! * unit) },
             (ctx) => (kind === "mint" ? mintSets : mergeSets)(ctx, session.party, terms, k!));
@@ -285,9 +400,7 @@ function Sets({ m, chain, session, onChanged, halted }: Live & { halted: boolean
         return <>{kind === "mint" ? "Minted" : "Merged"} {n(k!)} pairs {kind === "mint" ? "for" : "into"} {sats(k! * unit)}. <Txid txid={r.txid} /></>;
     });
     return (
-        <Panel title="Advanced">
-            <details>
-                <summary>Mint or merge {m.outcomes[0]} + {m.outcomes[1]} pairs</summary>
+        <TradeDisclosure title={`Mint or merge ${m.outcomes[0]} + ${m.outcomes[1]} pairs`}>
                 <p className="muted small">Mint: lock {sats(unit)} to get one {m.outcomes[0]} and one {m.outcomes[1]} share. Merge: hand one of each back for {sats(unit)}.</p>
                 <label className="field">
                     <span>Pairs</span>
@@ -300,12 +413,11 @@ function Sets({ m, chain, session, onChanged, halted }: Live & { halted: boolean
                 {mintBlock && <p className="hint">Mint: {mintBlock}.</p>}
                 {mergeBlock && <p className="hint">Merge: {mergeBlock}.</p>}
                 <ActionStatus s={act} />
-            </details>
-        </Panel>
+        </TradeDisclosure>
     );
 }
 
-const EXPIRY = [["none", "No expiry"], ["3600", "1 hour"], ["86400", "1 day"], ["604800", "7 days"], ["custom", "Custom"]] as const;
+const EXPIRY = [["none", "About 5 years"], ["3600", "1 hour"], ["86400", "1 day"], ["604800", "7 days"], ["custom", "Custom"]] as const;
 const randomInt = (max: number) => crypto.getRandomValues(new Uint32Array(1))[0]! % max;
 
 /** Identical terms share one offer script and the server keeps one live offer per script, so expiries get jitter. */
@@ -315,11 +427,14 @@ function expiryUnix(choice: string, customUnix: number): bigint {
     return BigInt((choice === "custom" ? customUnix : now + Number(choice)) + randomInt(60));
 }
 
-function OrderForm({ m, chain, session, onChanged }: Live) {
+function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef }: Live & {
+    initialChoice: TradeChoice;
+    disclosureRef: Ref<HTMLDetailsElement>;
+}) {
     const { config, holdings, refreshHoldings } = useApp();
     const unit = BigInt(m.terms!.unitSats);
-    const [side, setSide] = useState<Side>("buy");
-    const [outcome, setOutcome] = useState<Outcome>("yes");
+    const [side, setSide] = useState<Side>(initialChoice.side);
+    const [outcome, setOutcome] = useState<Outcome>(initialChoice.outcome);
     const [priceText, setPrice] = useState("");
     const [sizeText, setSize] = useState("1");
     const [minText, setMin] = useState("");
@@ -344,13 +459,15 @@ function OrderForm({ m, chain, session, onChanged }: Live) {
             : `Smallest partial fill must be worth at least ${sats(MIN_BET_SATS)}: ${n(minFillFor(price))} shares at this price`;
     } else if (expiry === "custom" && !(customUnix > Date.now() / 1000 + 60)) blocker = "Pick an expiry at least a minute ahead";
     else if (side === "buy" && holdings && holdings.plainSats < size * price + 2n * CARRIER_SATS) {
-        blocker = `You need ${sats(size * price + 2n * CARRIER_SATS)}: your order plus 2 × ${CARRIER_SATS} sats (the minimum any coin needs)`;
-    } else if (side === "sell" && held < size) blocker = `You only have ${n(held)} ${label} shares`;
+        blocker = `You need ${sats(size * price + 2n * CARRIER_SATS)}, including the order deposit and wallet change`;
+    } else if (!holdings) blocker = "Checking your wallet balance…";
+    else if (side === "sell" && held < size) blocker = `You only have ${n(held)} ${label} shares`;
     const crosses = !!price && (side === "buy" ? !!quote.ask && price >= BigInt(quote.ask) : !!quote.bid && price <= BigInt(quote.bid));
 
     const submit = () => act.run(async (step) => {
         step(VERIFYING);
         const terms = await verifiedTerms(chain, config, m);
+        await requireTrading(m);
         step("Placing your order");
         const r = await postOrder(chain, session, config, m, terms, { side, outcome, price: price!, size: size!, minFill: minFill!, expiresAt: expiryUnix(expiry, customUnix) });
         void refreshHoldings();
@@ -360,8 +477,8 @@ function OrderForm({ m, chain, session, onChanged }: Live) {
     });
 
     return (
-        <Panel title="Set your own price">
-            <p className="muted small">Don't like the current price? Name yours. Your order waits until someone takes it, and you can cancel any time before then.</p>
+        <TradeDisclosure id="custom-price" title="Set your own price" elementRef={disclosureRef}>
+            <p className="muted small">Post a price for someone else to accept. Orders can still fill after the market closes. Cancel anything you no longer want filled.</p>
             <Seg name="Order side" value={side} options={[["buy", "Bet"], ["sell", "Cash out"]] as const} onChange={(v) => setSide(v)} />
             <Seg name="Order outcome" value={outcome} options={outcomeOptions(m)} onChange={(v) => setOutcome(v)} />
             <div className="row2">
@@ -400,41 +517,39 @@ function OrderForm({ m, chain, session, onChanged }: Live) {
                         : `Sets aside ${n(size)} ${label} shares and ${CARRIER_SATS} sats. Your cash collects in the order and is paid out on the last fill or when you cancel.`}
                 </p>
             ) : null}
-            {crosses && <p className="notice warn">You can already get this price right now. Orders here never match existing prices automatically: use Place a bet above instead.</p>}
+            {crosses && <p className="notice warn">A current offer is already at this price or better. Use the trade ticket above for an immediate fill.</p>}
             {blocker && <p className="hint">{blocker}</p>}
             <button type="button" className="btn primary wide" disabled={!!blocker || act.busy} onClick={() => void submit()}>
                 {price && size ? `Post order: ${side === "buy" ? "bet on" : "cash out"} ${n(size)} ${label} at ${n(price)} sats` : "Post order"}
             </button>
             <ActionStatus s={act} />
-        </Panel>
+        </TradeDisclosure>
     );
 }
 
-function MyOrders({ m, onChanged, session, offers }: Live & { offers?: OfferJson[] }) {
-    if (!offers) return null;
-    const mine = offers.filter((o) => o.terms.makerScript === session.script && o.status === "open");
+function MyOrders({ m, onChanged, session, offers, trading }: Live & { offers?: OfferJson[]; trading: boolean }) {
+    const mine = offers?.filter((o) => o.terms.makerScript === session.script && o.status === "open") ?? [];
+    if (!mine.length) return null;
     return (
-        <Panel title="Open orders">
-            {m.status === "halted" && mine.length > 0 && <p className="notice warn">Others can still take these orders while betting is paused here. Cancel any you no longer want.</p>}
-            {mine.length === 0 ? <p className="state">No open orders in this market.</p> : (
-                <table className="data compact">
-                    <thead><tr><th scope="col">Order</th><th scope="col" className="num">Price</th><th scope="col" className="num">Shares left</th><th scope="col">Expires</th><th scope="col"><span className="sr-only">Action</span></th></tr></thead>
-                    <tbody>
-                        {mine.map((o) => {
-                            const label = `${o.terms.side === "buy" ? "Bet on" : "Cash out"} ${m.outcomes[o.outcome === "yes" ? 0 : 1]}`;
-                            return (
-                                <tr key={o.id}>
-                                    <td>{label}</td>
-                                    <td className="num">{n(o.terms.priceSats)}</td>
-                                    <td className="num">{n(o.remaining)}</td>
-                                    <td><Time t={fromUnix(o.terms.expiresAtUnix)} /></td>
-                                    <td><CancelButton o={o} label={`${label} @ ${o.terms.priceSats}`} onDone={onChanged} /></td>
-                                </tr>
-                            );
-                        })}
-                    </tbody>
-                </table>
+        <Panel title={`Open orders (${mine.length})`} className="trade-surface trade-orders">
+            {!trading && (
+                <p className="notice warn">Open orders can still fill until you cancel them or they expire. Cancel any order you no longer want filled.</p>
             )}
+            <ul>
+                {mine.map((o) => {
+                    const label = `${o.terms.side === "buy" ? "Bet on" : "Cash out"} ${m.outcomes[o.outcome === "yes" ? 0 : 1]}`;
+                    return (
+                        <li key={o.id}>
+                            <div>
+                                <strong>{label}</strong>
+                                <p>{n(o.remaining)} shares left at {sats(o.terms.priceSats)} each</p>
+                                <p>{o.terms.expiresAtUnix === "0" ? "No expiry" : <>Expires <Time t={fromUnix(o.terms.expiresAtUnix)} /></>}</p>
+                            </div>
+                            <CancelButton o={o} label={`${label} @ ${o.terms.priceSats}`} onDone={onChanged} />
+                        </li>
+                    );
+                })}
+            </ul>
         </Panel>
     );
 }
@@ -460,14 +575,14 @@ export function CancelButton({ o, label, onDone }: { o: OfferJson; label: string
     );
 }
 
-function Resolve({ m, chain, session, onChanged }: Live) {
+function Resolve({ m, chain, session, onChanged, now }: Live & { now: number }) {
     const { config } = useApp();
     const [outcome, setOutcome] = useState<BinaryOutcome>("yes");
     const [note, setNote] = useState("");
     const [sure, setSure] = useState(false);
     const [unsent, setUnsent] = useState<CertificateJson | null>(null);
     const act = useAction();
-    const early = Date.now() < Number(m.terms!.closeAtUnix) * 1000;
+    const early = now < Number(m.terms!.closeAtUnix) * 1000;
     const resolve = () => act.run(async (step) => {
         step(VERIFYING);
         const terms = await verifiedTerms(chain, config, m);

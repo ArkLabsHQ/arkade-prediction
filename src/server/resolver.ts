@@ -96,7 +96,7 @@ export async function requestCertificates(d: Deps & { log: (m: string, e?: Recor
         closeAtUnix: String(m.close_at), timeoutAtUnix: String(m.timeout_at), source: snapshot.binding,
     };
     const request = JSON.stringify({
-        marketId: m.id, definition, assets: terms.assets, unitSats: terms.unitSats.toString(), epoch: m.oracle_epoch,
+        vaultVersion: terms.vaultVersion, marketId: m.id, definition, assets: terms.assets, unitSats: terms.unitSats.toString(), epoch: m.oracle_epoch,
         deployment: { network: d.cfg.APM_NETWORK, arkSigner: hex.encode(d.net.ark.serverKey), emulatorSigner: hex.encode(d.net.ark.emulatorKey!) },
         oracle: { keys: terms.oracleKeys.map((k) => hex.encode(k)), threshold: terms.oracleThreshold },
         atBlock,

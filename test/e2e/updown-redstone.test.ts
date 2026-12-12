@@ -2,14 +2,34 @@ import { describe, expect, it } from "vitest";
 import { hex } from "@scure/base";
 import { contractCoin, execute, issueMarketAssets, openVault, resolvePriceMarket, walletParty, type Ctx } from "../../src/core/actions.js";
 import { marketContracts, type VaultTerms } from "../../src/core/market.js";
-import { feedIdBytes, latestPackages, packageSignerKey, priceReport, type RedStonePackage } from "../../src/core/redstone.js";
+import { feedIdBytes, packageSignerKey, priceReport, type RedStonePackage } from "../../src/core/redstone.js";
 import { connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, spendableAt, waitFor } from "./env.js";
 import { network } from "./market.js";
+import { liveBtcPackages, signedBtcRound } from "./redstone-env.js";
 
 const roundOf = (ps: RedStonePackage[]) => BigInt(ps[0]!.timestampMilliseconds);
 
+async function liveRounds() {
+    const start = await liveBtcPackages();
+    const end = await waitFor(async () => {
+        const ps = await liveBtcPackages();
+        return roundOf(ps) > roundOf(start) && ps;
+    }, { what: "a later RedStone round", timeoutMs: 120_000, intervalMs: 3000 });
+    return [start, end] as const;
+}
+
+function replayRounds() {
+    return [
+        signedBtcRound(1_791_600_000_000, [82040, 82020, 82050, 82010, 82030]),
+        signedBtcRound(1_791_600_300_000, [82034, 82021, 82032, 82025, 82041]),
+    ] as const;
+}
+
 describe("up/down market settled by RedStone's own signatures", () => {
-    it("compares the signed medians of two live rounds and refuses the other side and swapped rounds", { timeout: 600_000 }, async () => {
+    it.each([
+        { source: "live rounds", roundsFor: liveRounds },
+        { source: "replay rounds with local signing keys", roundsFor: replayRounds },
+    ])("compares the signed medians of two $source and refuses the other side and swapped rounds", { timeout: 600_000 }, async ({ roundsFor }) => {
         const ark = await connectArkade();
         const ctx: Ctx = { ark, net: network(ark), indexer: indexerProvider };
         const w = await newWallet();
@@ -17,12 +37,8 @@ describe("up/down market settled by RedStone's own signatures", () => {
         await waitFor(async () => (await w.wallet.getBalance()).available >= 30_000, { what: "funded" });
         const party = await walletParty(w.wallet, w.identity);
 
-        const startPkgs = await latestPackages("BTC");
+        const [startPkgs, endPkgs] = await roundsFor();
         const signers = startPkgs.map(packageSignerKey);
-        const endPkgs = await waitFor(async () => {
-            const ps = await latestPackages("BTC");
-            return roundOf(ps) > roundOf(startPkgs) && ps;
-        }, { what: "a later RedStone round", timeoutMs: 120_000, intervalMs: 3000 });
         const start = priceReport("BTC", startPkgs, signers, roundOf(startPkgs));
         const end = priceReport("BTC", endPkgs, signers, roundOf(endPkgs));
 

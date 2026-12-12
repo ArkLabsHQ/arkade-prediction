@@ -5,7 +5,7 @@ export type ActionKind = "buy" | "sell" | "mint" | "merge" | "post" | "cancel" |
 
 /**
  * signing: built, not yet handed to Arkade. submitting: txid known, submission in flight.
- * accepted: Arkade answered with the txid. confirmed: the indexer serves the tx.
+ * accepted: Arkade answered with the txid. confirmed: the indexer serves its output.
  * uncertain: submission errored after the txid was fixed, so it may still have landed.
  * unregistered: an order is funded but the server has not indexed it yet.
  */

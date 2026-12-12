@@ -2,8 +2,12 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { base64, hex } from "@scure/base";
 
-/** RedStone's public latest-value gateway for the primary-prod data service (no API key). */
-export const REDSTONE_GATEWAY = "https://oracle-gateway-1.a.redstone.finance/v2/data-packages/latest/redstone-primary-prod";
+export const REDSTONE_GATEWAY = "https://oracle-gateway.a.redstone.finance";
+
+export interface RedStoneGateway {
+    url?: string;
+    apiKey?: string;
+}
 
 /**
  * redstone-primary-prod signers as 0x10 keys, recovered from their own signatures on BTC and ETH (2026-10-09).
@@ -59,13 +63,18 @@ export function signable(feed: Uint8Array, value: Uint8Array, timestampMs: Uint8
 
 /** Compressed key of a package's signer, as a 0x10 attestor key, recovered from its own signature. */
 export function packageSignerKey(p: RedStonePackage): Uint8Array {
+    return packageSigner(p).key;
+}
+
+function packageSigner(p: Omit<RedStonePackage, "signerAddress"> & { signerAddress?: string }) {
     const dp = p.dataPoints[0]!;
     const sig = base64.decode(p.signature);
+    if (sig.length !== 65) throw new Error("invalid RedStone signature length");
     const h = keccak_256(signable(feedIdBytes(dp.dataFeedId), be(scaled(dp.value), 32), be(BigInt(p.timestampMilliseconds), 6)));
     const key = secp256k1.Signature.fromBytes(sig.slice(0, 64), "compact").addRecoveryBit(sig[64]! - 27).recoverPublicKey(h);
     const address = `0x${hex.encode(keccak_256(key.toBytes(false).slice(1)).slice(-20))}`;
-    if (address !== p.signerAddress.toLowerCase()) throw new Error(`package signature does not recover ${p.signerAddress}`);
-    return Uint8Array.from([0x10, ...key.toBytes(true)]);
+    if (p.signerAddress !== undefined && address !== p.signerAddress.toLowerCase()) throw new Error(`package signature does not recover ${p.signerAddress}`);
+    return { address, key: Uint8Array.from([0x10, ...key.toBytes(true)]) };
 }
 
 /** Places each committed signer's package for round settleAtMs in its slot; others get an empty slot. */
@@ -96,9 +105,51 @@ export function priceReport(feed: string, packages: RedStonePackage[], signers: 
     return report;
 }
 
-export async function latestPackages(feed: string, fetchImpl: typeof fetch = fetch, gateway = REDSTONE_GATEWAY): Promise<RedStonePackage[]> {
-    const r = await fetchImpl(gateway, { signal: AbortSignal.timeout(15_000) });
-    if (!r.ok) throw new Error(`RedStone gateway answered ${r.status}`);
-    const body = (await r.json()) as Record<string, RedStonePackage[] | undefined>;
-    return body[feed] ?? [];
+type GatewayPackage = Omit<RedStonePackage, "signerAddress" | "dataPoints"> & {
+    signerAddress?: string;
+    dataPoints: { dataFeedId: string; value: number | string; decimals?: number; valueByteSize?: number }[];
+};
+
+export async function recentPackages(
+    feeds: readonly string[], fetchImpl: typeof fetch = fetch, gateway: RedStoneGateway = {}, roundMs?: number,
+): Promise<Record<string, RedStonePackage[]>> {
+    if (!feeds.length) return {};
+    const url = new URL(gateway.url ?? REDSTONE_GATEWAY);
+    if (gateway.apiKey && url.protocol !== "https:") throw new Error("RedStone credentials require an HTTPS gateway");
+    const route = roundMs === undefined ? "latest" : "historical";
+    const timestamp = roundMs === undefined ? "" : `/${roundMs}`;
+    url.pathname = `${url.pathname.replace(/\/+$/, "")}/v2/data-packages/${route}-by-data-feeds/redstone-primary-prod${timestamp}`;
+    url.searchParams.set("dataFeedIds", [...new Set(feeds)].sort().join(","));
+    const response = await fetchImpl(url, {
+        signal: AbortSignal.timeout(5_000),
+        redirect: "error",
+        ...(gateway.apiKey ? { headers: { "x-api-key": gateway.apiKey } } : {}),
+    });
+    if (roundMs !== undefined && response.status === 404) return {};
+    if (!response.ok) {
+        const credentials = !gateway.apiKey && [401, 403].includes(response.status) ? ". Configure REDSTONE_API_KEY." : "";
+        throw new Error(`RedStone gateway answered ${response.status}${credentials}`);
+    }
+    const body = await response.json() as Record<string, GatewayPackage[] | undefined>;
+    return Object.fromEntries([...new Set(feeds)].map((feed) => [feed, (body[feed] ?? []).flatMap((raw) => {
+        const dp = raw?.dataPoints?.[0];
+        if (raw?.dataPoints?.length !== 1 || dp?.dataFeedId !== feed) return [];
+        if ((dp.decimals ?? 8) !== 8 || (dp.valueByteSize ?? 32) !== 32) return [];
+        const value = typeof dp.value === "string" && dp.value.trim() ? Number(dp.value) : dp.value;
+        if (typeof value !== "number" || value < 0 || !Number.isSafeInteger(Math.round(value * 1e8))) return [];
+        if (!Number.isSafeInteger(raw.timestampMilliseconds) || raw.timestampMilliseconds <= 0 || raw.timestampMilliseconds >= 2 ** 48) return [];
+        if (roundMs !== undefined && raw.timestampMilliseconds !== roundMs) return [];
+        const pkg = { ...raw, dataPoints: [{ dataFeedId: feed, value }] };
+        try {
+            return [{ ...pkg, signerAddress: packageSigner(pkg).address }];
+        } catch {
+            return [];
+        }
+    })]));
+}
+
+export async function latestPackages(
+    feed: string, fetchImpl: typeof fetch = fetch, gateway: RedStoneGateway = {},
+): Promise<RedStonePackage[]> {
+    return (await recentPackages([feed], fetchImpl, gateway))[feed] ?? [];
 }

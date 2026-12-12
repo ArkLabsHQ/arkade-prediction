@@ -47,6 +47,7 @@ export function checkDisplayedBinding(m: MarketJson, dep: Deployment): void {
         throw new Error("the source shown differs from the committed source identity");
     }
     const expected = bindingOf({
+        vaultVersion: t.vaultVersion ?? 2,
         network: dep.network, arkSigner: dep.arkSigner, emulatorSigner: dep.emulatorSigner, marketId: m.id, definition,
         unitSats: BigInt(t.unitSats), assets: t.assets, oracleKeys: t.oracleKeys, oracleThreshold: t.oracleThreshold, oracleEpoch: m.oracle.epoch,
     });

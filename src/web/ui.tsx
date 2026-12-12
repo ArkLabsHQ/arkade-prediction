@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useState, useSyncExternalStore, type DependencyList, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DependencyList, type ReactNode } from "react";
 import type { MarketJson } from "../shared/api.js";
 import { ApiError } from "./api.js";
 import { useApp } from "./ctx.js";
 import { errMsg, rel, safeHref, short, when } from "./format.js";
-import { isOpenKeystore } from "./keystore.js";
 
 // --- routing ----------------------------------------------------------------------------------
 
 const navListeners = new Set<() => void>();
 const notify = () => navListeners.forEach((l) => l());
 window.addEventListener("popstate", notify);
+
+export function replaceSearch(to: string) {
+    if (to !== location.pathname + location.search) history.replaceState(null, "", to);
+    notify();
+}
 
 export function navigate(to: string, scroll = true) {
     if (to !== location.pathname + location.search) history.pushState(null, "", to);
@@ -93,13 +97,18 @@ export interface ActionState {
 
 export function useAction() {
     const [state, setState] = useState<ActionState>({ busy: false });
+    const running = useRef(false);
     const run = useCallback(async (fn: (step: (s: string) => void) => Promise<ReactNode>) => {
+        if (running.current) return;
+        running.current = true;
         setState({ busy: true, step: "Working" });
         try {
             const done = await fn((step) => setState({ busy: true, step }));
             setState({ busy: false, done });
         } catch (e) {
             setState({ busy: false, error: errMsg(e) });
+        } finally {
+            running.current = false;
         }
     }, []);
     return { ...state, run };
@@ -154,16 +163,21 @@ export function Txid({ txid }: { txid: string }) {
 }
 
 export function Copy({ text, label = "Copy" }: { text: string; label?: string }) {
-    const [done, setDone] = useState(false);
-    return (
-        <button
-            type="button"
-            className="btn small"
-            onClick={() => void navigator.clipboard.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); })}
-        >
-            {done ? "Copied" : label}
-        </button>
-    );
+    const [status, setStatus] = useState<"copied" | "failed">();
+    useEffect(() => {
+        if (!status) return;
+        const timer = setTimeout(() => setStatus(undefined), 2500);
+        return () => clearTimeout(timer);
+    }, [status]);
+    const copy = async () => {
+        try {
+            await navigator.clipboard.writeText(text);
+            setStatus("copied");
+        } catch { setStatus("failed"); }
+    };
+    return <button type="button" className="btn small" aria-live="polite" onClick={() => void copy()}>
+        {status === "copied" ? "Copied" : status === "failed" ? "Copy failed" : label}
+    </button>;
 }
 
 export function StatusBadge({ m }: { m: MarketJson }) {
@@ -172,13 +186,6 @@ export function StatusBadge({ m }: { m: MarketJson }) {
 }
 
 export const outcomeName = (m: MarketJson, o: "yes" | "no" | "invalid") => (o === "invalid" ? "invalid (50/50)" : m.outcomes[o === "yes" ? 0 : 1]);
-
-export function LockedNotice({ what }: { what: string }) {
-    const { chain, chainError } = useApp();
-    if (!chain) return <p className="state">{chainError ? "The Arkade service is unreachable, so" : "Connecting to Arkade;"} you cannot {what} yet.</p>;
-    if (isOpenKeystore()) return <p className="state">Opening your wallet…</p>;
-    return <p className="state">Unlock your wallet to {what}. <Link to="/wallet">Open wallet</Link></p>;
-}
 
 /** Arkade's pixel "A" from the brand kit, on its native 4x4 grid. */
 export function Logo({ className = "logo", color = "var(--orange)" }: { className?: string; color?: string }) {
@@ -196,7 +203,7 @@ export function Logo({ className = "logo", color = "var(--orange)" }: { classNam
 export function PixBar({ p }: { p: number | null }) {
     const on = p === null ? 0 : Math.round(p * 20);
     return (
-        <div className={`pixbar${p === null ? " empty" : ""}`} aria-hidden="true">
+        <div className="pixbar" aria-hidden="true">
             {Array.from({ length: 20 }, (_, k) => <i key={k} className={k < on ? "on" : undefined} style={{ ["--k" as string]: k }} />)}
         </div>
     );

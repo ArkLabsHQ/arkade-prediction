@@ -5,12 +5,15 @@
   "type": "module",
   "description": "BTC-collateralized prediction markets on Arkade",
   "engines": {
-    "node": ">=22.12.0 <27"
+    "node": ">=22.13.0 <27"
   },
   "packageManager": "pnpm@10.34.5",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run test/unit",
+    "test:browser": "node scripts/browser-demo.mjs",
+    "test:markets": "node scripts/browser-markets.mjs",
+    "test:browser:renewal": "node --import tsx scripts/browser-demo.mjs --renew",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "contracts:build": "node contracts/build.mjs",
     "contracts:check": "node contracts/build.mjs --check",
@@ -26,13 +29,13 @@
     "test:all": "node scripts/regtest.mjs test"
   },
   "dependencies": {
-    "@arkade-os/sdk": "0.4.78",
+    "@arkade-os/sdk": "0.5.22",
     "@hono/node-server": "^1.19.17",
-    "@noble/curves": "2.0.1",
-    "@noble/hashes": "2.0.1",
-    "@scure/base": "2.0.0",
-    "@scure/bip39": "2.0.1",
-    "@scure/btc-signer": "2.0.1",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@scure/base": "2.4.0",
+    "@scure/bip39": "2.4.0",
+    "@scure/btc-signer": "2.4.1",
     "eventsource": "^4.1.1",
     "hono": "^4.13.13",
     "react": "^19.3.0",
@@ -40,6 +43,8 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@arkade-os/compiler": "0.2.0",
+    "@playwright/test": "1.66.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

@@ -27,6 +27,10 @@ describe("config redaction", () => {
             ORACLE_URL: "https://oracle.example:8443/v1/SECRET-oracle",
             POLYMARKET_GAMMA_URL: "https://gamma.example/?apikey=SECRET-gamma",
             POLYGON_RPC_URLS: "https://polygon-mainnet.g.alchemy.com/v2/SECRET-alchemy,https://lb.drpc.org/ogrpc?network=polygon&dkey=SECRET-drpc",
+            REDSTONE_API_KEY: "SECRET-redstone",
+            REDSTONE_GATEWAY_URL: "https://gateway.example/SECRET-price",
+            EXECUTOR_URL: "http://executor:7072/SECRET-watch",
+            EXECUTOR_ADMIN_URL: "http://executor:7073/SECRET-admin",
             ORACLE_SECRET_KEY: "5ec2e7".padEnd(64, "0"),
             OPERATOR_MNEMONIC: "SECRET mnemonic words",
         });
@@ -37,6 +41,10 @@ describe("config redaction", () => {
             ARK_SERVER_URL: "http://arkd:7070",
             ORACLE_URL: "https://oracle.example:8443",
             POLYGON_RPC_URLS: ["https://polygon-mainnet.g.alchemy.com", "https://lb.drpc.org"],
+            REDSTONE_API_KEY: true,
+            REDSTONE_GATEWAY_URL: "https://gateway.example",
+            EXECUTOR_URL: "http://executor:7072",
+            EXECUTOR_ADMIN_URL: "http://executor:7073",
             ORACLE_SECRET_KEY: true,
             OPERATOR_MNEMONIC: true,
             LP_MNEMONIC: false,
@@ -45,11 +53,18 @@ describe("config redaction", () => {
 });
 
 describe("endpoint and pin defaults", () => {
+    it("requires both Executor endpoints and a renewal window", () => {
+        const urls = { EXECUTOR_URL: "http://executor", EXECUTOR_ADMIN_URL: "http://admin" };
+        expect(() => loadConfig({ ...BASE, EXECUTOR_URL: urls.EXECUTOR_URL })).toThrow(/set both/);
+        expect(() => loadConfig({ ...BASE, EXECUTOR_ADMIN_URL: urls.EXECUTOR_ADMIN_URL })).toThrow(/set both/);
+        expect(() => loadConfig({ ...BASE, ...urls, RENEW_THRESHOLD_SECONDS: "0" })).toThrow(/positive renewal window/);
+        expect(loadConfig({ ...BASE, ...urls }).MARKET_BASE_SATS).toBe(330);
+    });
+
     it("needs neither endpoints nor pins on mutinynet", () => {
         const cfg = loadConfig({ APM_NETWORK: "mutinynet" });
         expect(cfg).toMatchObject({
             ARK_SERVER_URL: "https://mutinynet.arkade.sh",
-            EMULATOR_URL: "https://emulator.mutinynet.arkade.sh",
             ESPLORA_URL: "https://mempool.mutinynet.arkade.sh/api",
         });
         expect(cfg.ARK_SIGNER_PUBKEY).toBeUndefined();

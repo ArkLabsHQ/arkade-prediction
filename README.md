@@ -1,22 +1,51 @@
 # Arkade prediction markets
 
-BTC-collateralized binary prediction markets on Arkade. Every YES/NO claim is a native Arkade asset backed by
-sats locked in a per-market covenant vault; orders are funded covenant VTXOs that fill while makers are offline;
-outcomes come from an attestor whose signature is checked inside the covenant. Markets are imported from
-Polymarket (CTF v1 binary) or created by users.
+Buy and sell binary YES and NO shares backed by test sats on Arkade. A covenant holds the collateral and checks signed results. Funded orders can trade while their makers are offline.
 
-**State:** regtest proof of concept complete and tested; on Mutinynet, imported markets activated and received
-LP liquidity, and a custom market traded, resolved and redeemed, all with funded test wallets; no hosted
-deployment yet. Test funds only.
+## Try a prediction on regtest
 
-## Quick start (regtest)
+Use Docker Compose, Node.js 22.13 or newer (below 27), and pnpm 10. Run these commands from the repository root.
 
 ```sh
-git submodule update --init regtest && pnpm install
-node scripts/regtest.mjs up      # isolated regtest stack + app + attestor -> http://localhost:37400
-node scripts/regtest.mjs demo    # deterministic end-to-end demo (prints DEMO OK)
-node scripts/regtest.mjs test    # typecheck, unit, fill planner, regtest e2e
+git submodule update --init regtest
+pnpm install --frozen-lockfile
+pnpm regtest:up
 ```
+
+Open [Arkade Sprint](http://127.0.0.1:41900/demo) and back Comet or Volt. Two temporary wallets create a market, list a share and trade it for 500 test sats. Once the trade is confirmed you can close the tab. Return in the same browser to see the signed result, verified return and transaction receipts. A race takes about 80 seconds.
+
+- The race is simulated. The last digit of the vault funding transaction determines the winner, so the result is knowable in advance. The development oracle signs after close. The trade, collateral and payout are real **regtest** transactions.
+- At the default settings the winner receives 1,330 sats and the other side gets 330 sats. Both amounts include the refundable 330-sat deposit. The demo discards its temporary keys after trading, leaving any test balances inaccessible. It never uses your saved wallet.
+- For manual trading, open [Markets](http://127.0.0.1:41900/markets), create a test wallet and request sats. The [operator console](http://127.0.0.1:41901) and Executor administration endpoint are loopback-only by default. Never use real bitcoin here.
+
+## What runs unattended
+
+The app uses Arkade SDK 0.5.22, compiler 0.2.0 and the integrated arkd signer. The [contracts](contracts/README.md) import reusable [price verification spells](packages/spellbook/README.md). Historical artifacts stay available for existing markets and orders. Keep the original signing service available for legacy contracts that require it.
+
+- Creators fund the initial collateral and vault base. New markets use a 330-sat base by default, down from 1,000. It stays locked after redemption. Buyers and sellers fund their own orders. Complementary bids can mint matched sets without an app wallet.
+- [Executor](packages/executor/README.md) renews registered v3 vaults, offers and claim boxes without wallet keys. The regtest stack includes it. Elsewhere, set both `EXECUTOR_URL` and private `EXECUTOR_ADMIN_URL` or leave both unset for local renewal. Only zero-fee renewal is supported.
+- Keep one writer running with `WORKERS=all` for matching, result collection, resolution, automatic claims and expiry checks. It submits expired orders to Executor for settlement. New v3 purchases default to automatic payout when workers are enabled. You can opt out before buying.
+- Issuing imported markets still requires issuer funds. House quotes require a funded LP. The local faucet tops up test wallets at startup. See the [runbook](docs/operations.md) for recovery, funding and service configuration.
+
+## Verify the build
+
+```sh
+pnpm contracts:check
+pnpm typecheck
+pnpm test
+pnpm build
+pnpm exec playwright install chromium
+pnpm test:browser
+pnpm test:browser:renewal
+pnpm test:markets --resolve
+pnpm demo
+pnpm test:all
+pnpm regtest:down
+```
+
+Run the browser tests with the app up. `pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer before reopening Portfolio. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
+
+`pnpm test:browser` runs the Sprint demo. It checks mobile and desktop, paused and reduced motion, reopening a confirmed ticket, the actual payout and the market timeline. The renewal variant closes the tab, renews the purchased claim box in a regtest batch without the buyer key and verifies the batch ID and final return on the reopened ticket. `pnpm demo` exercises the four-trader CLI flow. `pnpm test:all` runs the unit, fill-planner and regtest suites. Three live RedStone tests require authenticated gateway access via `REDSTONE_API_KEY`. Signed replay tests run offline from the feed. Stop services with `pnpm regtest:down` to keep local volumes.
 
 ## Documents
 
@@ -32,7 +61,9 @@ node scripts/regtest.mjs test    # typecheck, unit, fill planner, regtest e2e
 | Decisions, plan, status | `DECISIONS.md`, `PLAN.md`, `STATUS.md` |
 | Research notes (emulator, Polymarket, solver patterns) | `docs/research/` |
 
-## Acceptance
+## Historical acceptance evidence
+
+This table records the earlier stack. It does not certify the current build on Mutinynet or a hosted deployment.
 
 Statuses: PASS (executed, evidence linked), FAIL, NOT RUN, UNSUPPORTED (not possible on the pinned stack).
 E2E commands are `pnpm exec vitest run --config vitest.e2e.config.ts <file>` against the regtest stack;
@@ -67,7 +98,6 @@ the full-suite log is `docs/evidence/e2e-regtest.txt`.
 
 ## Trust summary
 
-Covenant rules are enforced by the Arkade emulator and the operator's co-signature, not by Bitcoin consensus.
-Plain BTC can always exit unilaterally; claim value and pooled collateral depend on the operator and emulator
-staying honest and available, and on a keeper renewing covenant VTXOs before expiry. Details:
-`docs/threat-model.md`.
+The Arkade signer enforces covenant rules for collaborative transactions. Wallet BTC has a unilateral exit.
+Claim value and pooled collateral depend on the signer remaining honest and available and on covenant VTXOs
+being renewed before expiry. See the [threat model](docs/threat-model.md) for recovery paths and limits.

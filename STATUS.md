@@ -1,5 +1,7 @@
 # STATUS
 
+For the integrated signer and Executor stack, use the [current quick start](README.md) and [runbook](docs/operations.md). The session notes below describe the earlier build.
+
 Updated: 2026-10-08 (session 1). Branch `main`, local commits only (nothing pushed, nothing deployed).
 
 ## State

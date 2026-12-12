@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 import { networks, SingleKey } from "@arkade-os/sdk";
 import { postOffer, resolveMarket, spendableCoins, takeOffers, walletParty, mintSets, execute, type Ctx } from "../../src/core/actions.js";
 import { attestationMessage, evidenceDigest, signAttestation } from "../../src/core/attestation.js";
-import { autoClaim, claimBoxContract } from "../../src/core/claimBox.js";
+import { autoClaim, claimBoxContract, claimReceipt } from "../../src/core/claimBox.js";
 import { BINARY_VECTORS } from "../../src/core/payout.js";
 import { renewCovenantVtxos } from "../../src/core/renewal.js";
-import { arkProvider, connectArkade, emulatorProvider, expectCovenantRejection, faucet, indexerProvider, newWallet, randomP2TR, waitFor } from "./env.js";
+import { arkProvider, connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, randomP2TR, waitFor } from "./env.js";
 import { createMarket, network } from "./market.js";
 
 describe("claim box: owner offline through renewal and payout", () => {
@@ -33,12 +33,17 @@ describe("claim box: owner offline through renewal and payout", () => {
         const bought = await takeOffers(ctx, dana, [{ offer: { terms: ask, coin: askCoin }, qty: 3n }], { maxSpendSats: 2100n, receiveScript: box.pkScript });
         let boxCoin = await waitFor(async () => (await spendableCoins(ctx, box.pkScript)).find((c) => c.txid === bought.txid), { what: "box funded" });
         expect(boxCoin.assets).toEqual([{ assetId: m.assets.yes, amount: 3n }]);
+        expect(bought.receiveVout).toBe(boxCoin.vout);
+        const ticket = {
+            txid: bought.txid, vout: boxCoin.vout, script: Buffer.from(box.pkScript).toString("hex"),
+            ownerScript: Buffer.from(dana.script).toString("hex"), side: "yes" as const, quantity: 3n,
+        };
         const danaBefore = (await dana.coins()).reduce((s, c) => s + BigInt(c.value), 0n);
 
         // Keeper renews the box (and the vault) through a batch.
         const vaultCoin = (await spendableCoins(ctx, m.vault.pkScript))[0]!;
         const { commitmentTxid } = await renewCovenantVtxos(
-            { ark: arkProvider, emulator: emulatorProvider, indexer: indexerProvider, network: networks.regtest },
+            ark,
             [{ coin: boxCoin, contract: box }, { coin: vaultCoin, contract: m.vault }],
             SingleKey.fromRandomBytes().signerSession(),
         );
@@ -65,6 +70,9 @@ describe("claim box: owner offline through renewal and payout", () => {
         const paid = await autoClaim(ctx, m.terms, "yes", owner, boxCoin);
         expect(paid.payout).toBe(3000n);
         await waitFor(async () => (await dana.coins()).reduce((s, c) => s + BigInt(c.value), 0n) === danaBefore + 330n + 3000n, { what: "dana paid" });
+        const receipt = await waitFor(() => claimReceipt(ctx, m.terms, "yes", ticket), { what: "renewed ticket receipt", timeoutMs: 15_000 });
+        expect(receipt).toEqual({ txid: paid.txid, payout: 3000, carrier: 330, commitments: [commitmentTxid] });
+        await expect(claimReceipt(ctx, m.terms, "yes", { ...ticket, ownerScript: "00" })).rejects.toThrow(/recipient/);
         console.log(`box renew=${commitmentTxid} autoClaim=${paid.txid}`);
     });
 });

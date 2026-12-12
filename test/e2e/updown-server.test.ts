@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import type { MarketJson } from "../../src/shared/api.js";
 import { faucet, waitFor } from "./env.js";
+import { liveBtcPackages } from "./redstone-env.js";
 import { startServer, type TestServer } from "./server.js";
 
 let server: TestServer | undefined;
@@ -10,6 +11,7 @@ afterAll(async () => {
 
 describe("Polymarket Up/Down mirror run by the server", () => {
     it("imports a live BTC 5m event, opens its vault before the start, captures both RedStone rounds and resolves unattended", { timeout: 1_500_000 }, async () => {
+        await liveBtcPackages();
         server = await startServer({
             port: 37415,
             env: {

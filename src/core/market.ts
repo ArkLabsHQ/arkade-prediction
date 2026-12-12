@@ -6,29 +6,71 @@ import priceVaultArtifact from "../../contracts/artifacts/price_vault.json" with
 import upDownVaultArtifact from "../../contracts/artifacts/updown_vault.json" with { type: "json" };
 import pythUpDownVaultArtifact from "../../contracts/artifacts/pyth_updown_vault.json" with { type: "json" };
 import resolvedVaultArtifact from "../../contracts/artifacts/resolved_vault.json" with { type: "json" };
+import marketVaultV1 from "../../contracts/legacy/market_vault.v1.json" with { type: "json" };
+import marketVaultV2 from "../../contracts/legacy/market_vault.v2.json" with { type: "json" };
+import marketVaultAnyKeyV1 from "../../contracts/legacy/market_vault_anykey.v1.json" with { type: "json" };
+import marketVaultAnyKeyV2 from "../../contracts/legacy/market_vault_anykey.v2.json" with { type: "json" };
+import priceVaultV1 from "../../contracts/legacy/price_vault.v1.json" with { type: "json" };
+import priceVaultV2 from "../../contracts/legacy/price_vault.v2.json" with { type: "json" };
+import upDownVaultV1 from "../../contracts/legacy/updown_vault.v1.json" with { type: "json" };
+import upDownVaultV2 from "../../contracts/legacy/updown_vault.v2.json" with { type: "json" };
+import pythUpDownVaultV1 from "../../contracts/legacy/pyth_updown_vault.v1.json" with { type: "json" };
+import pythUpDownVaultV2 from "../../contracts/legacy/pyth_updown_vault.v2.json" with { type: "json" };
+import resolvedVaultV1 from "../../contracts/legacy/resolved_vault.v1.json" with { type: "json" };
+import resolvedVaultV2 from "../../contracts/legacy/resolved_vault.v2.json" with { type: "json" };
 import { assetScriptArgs } from "./assets.js";
 import { attestorScheme } from "./attestation.js";
 import { BINARY_VECTORS, type BinaryOutcome } from "./payout.js";
-import { loadProgram, type ContractArtifact } from "./programs.js";
+import { instantiate, loadProgram, type ContractArtifact } from "./programs.js";
 
-export const PROGRAMS = {
-    marketVault: loadProgram(marketVaultArtifact as ContractArtifact),
-    marketVaultAnyKey: loadProgram(marketVaultAnyKeyArtifact as ContractArtifact),
-    priceVault: loadProgram(priceVaultArtifact as ContractArtifact),
-    upDownVault: loadProgram(upDownVaultArtifact as ContractArtifact),
-    pythUpDownVault: loadProgram(pythUpDownVaultArtifact as ContractArtifact),
-    resolvedVault: loadProgram(resolvedVaultArtifact as ContractArtifact),
+export type VaultVersion = 1 | 2 | 3;
+const artifacts = {
+    1: {
+        marketVault: marketVaultV1,
+        marketVaultAnyKey: marketVaultAnyKeyV1,
+        priceVault: priceVaultV1,
+        upDownVault: upDownVaultV1,
+        pythUpDownVault: pythUpDownVaultV1,
+        resolvedVault: resolvedVaultV1,
+    },
+    2: {
+        marketVault: marketVaultV2,
+        marketVaultAnyKey: marketVaultAnyKeyV2,
+        priceVault: priceVaultV2,
+        upDownVault: upDownVaultV2,
+        pythUpDownVault: pythUpDownVaultV2,
+        resolvedVault: resolvedVaultV2,
+    },
+    3: {
+        marketVault: marketVaultArtifact,
+        marketVaultAnyKey: marketVaultAnyKeyArtifact,
+        priceVault: priceVaultArtifact,
+        upDownVault: upDownVaultArtifact,
+        pythUpDownVault: pythUpDownVaultArtifact,
+        resolvedVault: resolvedVaultArtifact,
+    },
 };
 
-export const TEMPLATE = {
-    marketVault: marketVaultArtifact.fingerprint,
-    resolvedVault: resolvedVaultArtifact.fingerprint,
-};
+function programs(version: VaultVersion) {
+    return Object.fromEntries(Object.entries(artifacts[version]).map(([k, a]) =>
+        [k, loadProgram(a as ContractArtifact)])) as Record<keyof typeof artifacts[3], ReturnType<typeof loadProgram>>;
+}
 
-/** All-Schnorr attestor sets keep the original vault, so existing markets are unchanged; ECDSA keys need the bytes[3] variant. */
+export const PROGRAMS = programs(3);
+const versions = { 1: programs(1), 2: programs(2), 3: PROGRAMS };
+const vaultPrograms = (terms: VaultTerms) => versions[terms.vaultVersion ?? 3];
+const NUMS_KEY = hex.decode("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0");
+const oldExit = (terms: VaultTerms): Record<string, Uint8Array | bigint> =>
+    terms.vaultVersion === 1 ? { noExitKey: NUMS_KEY, exit: terms.exitDelaySeconds } : {};
+
 const needsAnyKey = (keys: (Uint8Array | string)[]) => keys.some((k) => (typeof k === "string" ? k.length !== 64 : k.length !== 32));
-export const templateFor = (keys: (Uint8Array | string)[]) =>
-    needsAnyKey(keys) ? { ...TEMPLATE, marketVault: marketVaultAnyKeyArtifact.fingerprint } : TEMPLATE;
+export function templateFor(keys: (Uint8Array | string)[], version: VaultVersion = 3) {
+    if (version === 3 && !needsAnyKey(keys)) return TEMPLATE;
+    const a = artifacts[version];
+    const market = needsAnyKey(keys) ? a.marketVaultAnyKey : a.marketVault;
+    return { marketVault: market.fingerprint, resolvedVault: a.resolvedVault.fingerprint };
+}
+export const TEMPLATE = { marketVault: marketVaultArtifact.fingerprint, resolvedVault: resolvedVaultArtifact.fingerprint };
 
 export interface MarketAssets {
     ctrl: string;
@@ -61,6 +103,7 @@ export interface PythTerms {
 }
 
 export interface VaultTerms {
+    vaultVersion?: VaultVersion;
     assets: MarketAssets;
     /** Present for price markets, which ignore the attestor fields. */
     price?: PriceTerms;
@@ -121,8 +164,8 @@ function assetArgs(assets: MarketAssets) {
 
 export function resolvedVault(ark: ArkadeClient, terms: VaultTerms, outcome: BinaryOutcome): Contract {
     const v = BINARY_VECTORS[outcome];
-    return ark.contract(PROGRAMS.resolvedVault, {
-        ...assetArgs(terms.assets),
+    return instantiate(ark, vaultPrograms(terms).resolvedVault, {
+        ...assetArgs(terms.assets), ...oldExit(terms),
         unit: terms.unitSats,
         nYes: v.numerators[0],
         nNo: v.numerators[1],
@@ -143,8 +186,8 @@ function priceContracts(ark: ArkadeClient, terms: VaultTerms, p: PriceTerms) {
     if (p.kind === "updown" && p.endAtMs <= p.startAtMs) throw new Error("the end round must follow the start round");
     if (terms.unitSats <= 0n || terms.unitSats % 2n !== 0n) throw new Error("unit must be a positive even number of sats");
     const resolved = { yes: resolvedVault(ark, terms, "yes"), no: resolvedVault(ark, terms, "no"), invalid: resolvedVault(ark, terms, "invalid") };
-    const vault = ark.contract(p.kind === "threshold" ? PROGRAMS.priceVault : PROGRAMS.upDownVault, {
-        ...assetArgs(terms.assets),
+    const vault = instantiate(ark, p.kind === "threshold" ? vaultPrograms(terms).priceVault : vaultPrograms(terms).upDownVault, {
+        ...assetArgs(terms.assets), ...oldExit(terms),
         unit: terms.unitSats,
         capValue: terms.capSats,
         feedId: p.feedId,
@@ -165,8 +208,8 @@ function pythContracts(ark: ArkadeClient, terms: VaultTerms, p: PythTerms) {
         throw new Error("pyth terms need a 0x10 signer key, a feed id and an end after the start");
     }
     const resolved = { yes: resolvedVault(ark, terms, "yes"), no: resolvedVault(ark, terms, "no"), invalid: resolvedVault(ark, terms, "invalid") };
-    const vault = ark.contract(PROGRAMS.pythUpDownVault, {
-        ...assetArgs(terms.assets), unit: terms.unitSats, capValue: terms.capSats, feedId: BigInt(p.feedId), signer: p.signer,
+    const vault = instantiate(ark, vaultPrograms(terms).pythUpDownVault, {
+        ...assetArgs(terms.assets), ...oldExit(terms), unit: terms.unitSats, capValue: terms.capSats, feedId: BigInt(p.feedId), signer: p.signer,
         startTsUs: p.startTsUs, endTsUs: p.endTsUs, closeAt: terms.closeAt, timeoutAt: terms.timeoutAt,
         resolvedYes: resolved.yes.pkScript.slice(2), resolvedNo: resolved.no.pkScript.slice(2), resolvedInvalid: resolved.invalid.pkScript.slice(2),
     });
@@ -185,8 +228,8 @@ export function marketContracts(ark: ArkadeClient, terms: VaultTerms) {
         no: resolvedVault(ark, terms, "no"),
         invalid: resolvedVault(ark, terms, "invalid"),
     };
-    const vault = ark.contract(needsAnyKey(oracles) ? PROGRAMS.marketVaultAnyKey : PROGRAMS.marketVault, {
-        ...assetArgs(terms.assets),
+    const vault = instantiate(ark, needsAnyKey(oracles) ? vaultPrograms(terms).marketVaultAnyKey : vaultPrograms(terms).marketVault, {
+        ...assetArgs(terms.assets), ...oldExit(terms),
         unit: terms.unitSats,
         capValue: terms.capSats,
         "oracles.0": oracles[0]!,

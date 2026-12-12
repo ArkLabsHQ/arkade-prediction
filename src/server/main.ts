@@ -6,12 +6,13 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { hex } from "@scure/base";
-import { scriptOfAddress, type Party } from "../core/actions.js";
+import { type Party } from "../core/actions.js";
 import { createApi } from "./api.js";
 import { loadConfig, redacted } from "./config.js";
 import { all, getMeta, one, openDb, setMeta } from "./db.js";
 import { EventBus } from "./events.js";
 import { Keeper } from "./keeper.js";
+import { identifyFundedVaults } from "./recovery.js";
 import { WriterLease } from "./lease.js";
 import { connectNetwork, partyFromMnemonic, type NetworkHandle } from "./network.js";
 import { startEmbeddedAttestor } from "./embeddedAttestor.js";
@@ -46,7 +47,7 @@ function listener(kind: "public" | "admin"): Hono {
     root.all("*", async (c, next) => {
         if (!c.req.path.startsWith("/api/")) return next();
         if (ready) return ready[kind].fetch(c.req.raw);
-        return c.json({ error: "starting: waiting for arkd/emulator", code: "starting" }, 503);
+        return c.json({ error: "starting: waiting for Arkade signer", code: "starting" }, 503);
     });
     const webDir = join(process.cwd(), "dist", "web");
     root.use("/*", serveStatic({ root: "./dist/web" }));
@@ -79,7 +80,7 @@ async function connectWithRetry(): Promise<NetworkHandle> {
             return await connectNetwork(cfg);
         } catch (err) {
             if (String(err).includes("pinned") || String(err).includes("reports network")) throw err;
-            log("arkd/emulator unavailable, retrying", { error: String(err), attempt });
+            log("Arkade signer unavailable, retrying", { error: String(err), attempt });
             await new Promise((r) => setTimeout(r, Math.min(30_000, 1000 * 2 ** attempt)));
         }
     }
@@ -88,11 +89,12 @@ async function connectWithRetry(): Promise<NetworkHandle> {
 async function main(): Promise<void> {
     const net = await connectWithRetry();
     guardIdentity(net);
+    await identifyFundedVaults(db, net);
     const operator = cfg.OPERATOR_MNEMONIC ? await partyFromMnemonic(cfg, cfg.OPERATOR_MNEMONIC) : undefined;
     if (operator) operator.party.keepAssetsApart = true;
     const lp = cfg.LP_MNEMONIC ? await partyFromMnemonic(cfg, cfg.LP_MNEMONIC) : undefined;
     const devOracleKey = cfg.DEV_ORACLE_SECRET ? hex.encode(schnorr.getPublicKey(hex.decode(cfg.DEV_ORACLE_SECRET))) : undefined;
-    const keeperScript: Uint8Array = operator?.party.script ?? scriptOfAddress(await (lp?.wallet.getAddress() ?? Promise.reject(new Error("keeper needs OPERATOR_MNEMONIC or LP_MNEMONIC"))));
+    const keeperScript = operator?.party.script ?? lp?.party.script;
     const deps = { cfg, db, net, bus, devOracleKey };
     const keeper = new Keeper({ ...deps, wf, lease, operator: operator?.party as Party | undefined, lp: lp?.party, keeperScript, log });
 
@@ -107,7 +109,8 @@ async function main(): Promise<void> {
         return {
             db: await check(Promise.resolve(one(db, "SELECT 1"))),
             arkd: await check(net.arkProvider.getInfo()),
-            emulator: await check(net.emulator.getInfo()),
+            ...(net.emulator ? { legacySigner: await check(net.emulator.getInfo()) } : {}),
+            ...(keeper.delegations ? { executor: keeper.delegations.health() } : {}),
             writer: { ok: lease.held, detail: lease.held ? "holding writer lease" : "waiting for writer lease" },
             oracle: await attestorHealth(),
         };
@@ -195,7 +198,7 @@ async function main(): Promise<void> {
                   setInterval(() => {
                       if (!lease.held || capturing) return;
                       capturing = true;
-                      captureTick(db, 3).then((n) => n && log("RedStone round captured", { rounds: n }), (e) => log("round capture failed", { error: String(e) })).finally(() => (capturing = false));
+                      captureTick(db, 3, fetch, Date.now(), { url: cfg.REDSTONE_GATEWAY_URL, apiKey: cfg.REDSTONE_API_KEY }).then((n) => n && log("RedStone round captured", { rounds: n }), (e) => log("round capture failed", { error: String(e) })).finally(() => (capturing = false));
                   }, 2_000),
               ]
             : [];

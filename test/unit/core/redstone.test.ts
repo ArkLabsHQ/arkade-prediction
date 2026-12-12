@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { hex } from "@scure/base";
-import { packageSignerKey, priceReport, type RedStonePackage } from "../../../src/core/redstone.js";
+import { latestPackages, packageSignerKey, priceReport, type RedStonePackage } from "../../../src/core/redstone.js";
 
 const packages: RedStonePackage[] = JSON.parse(readFileSync(new URL("../../fixtures/redstone/btc-packages.json", import.meta.url), "utf8")).BTC;
 
@@ -21,5 +21,22 @@ describe("RedStone packages", () => {
         expect(report.prices.reverse().slice(1)).toEqual(packages.slice(1).map((p) => BigInt(Math.round(p.dataPoints[0]!.value * 1e8))));
         const present = report.prices.filter((x): x is bigint => x !== undefined).sort((x, y) => (x < y ? -1 : 1));
         expect(report.price).toBe(present[2]);
+    });
+
+    it("fetches a feed with an API key and recovers a missing signer address from the package", async () => {
+        const { signerAddress, ...original } = packages[0]!;
+        const input = {
+            ...original,
+            dataPoints: original.dataPoints.map((x) => ({ ...x, value: String(x.value) })),
+        };
+        const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ BTC: [input] }));
+        const fetched = await latestPackages("BTC", fetcher, { url: "https://example.test", apiKey: "test-key" });
+        expect(String(fetcher.mock.calls[0]?.[0])).toBe(
+            "https://example.test/v2/data-packages/latest-by-data-feeds/redstone-primary-prod?dataFeedIds=BTC",
+        );
+        expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ headers: { "x-api-key": "test-key" }, redirect: "error" });
+        expect(fetched[0]).toMatchObject({ signerAddress: signerAddress.toLowerCase(), dataPoints: original.dataPoints });
+        await expect(latestPackages("BTC", fetcher, { url: "http://example.test", apiKey: "test-key" })).rejects.toThrow("HTTPS");
+        expect(fetcher).toHaveBeenCalledTimes(1);
     });
 });

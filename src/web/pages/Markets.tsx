@@ -3,46 +3,45 @@ import type { MarketJson } from "../../shared/api.js";
 import { SECTIONS, type Section } from "../../shared/sections.js";
 import { api, enc, useLive } from "../api.js";
 import { useApp } from "../ctx.js";
-import { chanceOf, isTest, n, providerName, refPct, safeHref, sectionFor, unavailableReason } from "../format.js";
-import { ErrorBox, Link, Logo, PixBar, StatusBadge, Time, navigate, useNow, useSearch } from "../ui.js";
+import { isTest, n, pct, providerName, refPct, safeHref, sectionFor, unavailableReason, when } from "../format.js";
+import { ErrorBox, Link, PixBar, Time, replaceSearch, useNow, useSearch } from "../ui.js";
+
+import { MarketSkyline } from "../MarketSkyline.js";
+import { boardPrice, compareMarkets, liveWindow, marketView } from "../board.js";
+import { canTradeMarket, marketPayout, marketTimelineState } from "../marketStatus.js";
+import { Racer } from "../SprintTrack.js";
 
 type Page = { markets: MarketJson[]; next: string | null };
 const DAY = 86_400_000;
-const VIEWS = [["", "Open"], ["results", "Results"], ["all", "All"]] as const;
+const VIEWS = [["all", "All markets"], ["open", "Open"], ["waiting", "Pending"], ["results", "Results"]] as const;
 const QUICK = [["live", "Live now"], ["soon", "Closing soon"], ["new", "New"]] as const;
 type Quick = (typeof QUICK)[number][0];
 
-const liveWindow = (m: MarketJson, now: number) => {
-    const p = m.terms?.price;
-    if (p?.kind === "updown") return m.status === "open" && Number(p.startAtMs) <= now && now < Number(p.endAtMs);
-    const start = m.source?.startsAt ? Date.parse(m.source.startsAt) : NaN;
-    return m.status === "open" && start <= now && now < Date.parse(m.closeAt);
-};
 const QUICK_TEST: Record<Quick, (m: MarketJson, now: number) => boolean> = {
     live: liveWindow,
-    soon: (m, now) => m.status === "open" && Date.parse(m.closeAt) - now < DAY,
+    soon: (m, now) => canTradeMarket(m, now) && Date.parse(m.closeAt) - now < DAY,
     new: (m, now) => now - Date.parse(m.createdAt) < DAY,
 };
-const inView = (v: string, m: MarketJson) =>
-    v === "all" || (v === "results" ? m.status !== "open" && m.status !== "activating" : m.status === "open" && !isTest(m));
+const isSprint = (m: MarketJson) => m.category === "Demo" && m.oracle.policy === "dev-oracle" && m.question === "Who wins the Arkade sprint?";
 
 export function Markets() {
     const { config } = useApp();
     const query = new URLSearchParams(useSearch());
-    const view = query.get("v") ?? "";
+    const view = VIEWS.find(([id]) => id === query.get("v"))?.[0] ?? "all";
     const quick = QUICK.find(([k]) => k === query.get("f"))?.[0] ?? null;
     const section = SECTIONS.find((s) => s === query.get("s")) ?? null;
-    const [q, setQ] = useState("");
+    const q = query.get("q") ?? "";
     const [all, setAll] = useState<MarketJson[] | null>(null);
     const [error, setError] = useState<unknown>(null);
-    const now = useNow(30_000);
+    const now = useNow(5000);
 
     const setParam = (k: string, v: string | null) => {
         const p = new URLSearchParams(query);
         if (v) p.set(k, v);
         else p.delete(k);
+        if (k === "v") p.delete("f");
         const qs = p.toString();
-        navigate(`${location.pathname}${qs ? `?${qs}` : ""}`, false);
+        replaceSearch(qs ? "/markets?" + qs : "/markets");
     };
 
     // Sections, counts and quick filters need the whole board, so page through it once and filter here.
@@ -69,41 +68,66 @@ export function Markets() {
         for (const id of change) {
             api<MarketJson>(`/api/markets/${enc(id)}`).then((m) => setAll((prev) => {
                 if (!prev) return prev;
+                if (m.status === "hidden") return prev.filter(x => x.id !== m.id);
                 if (prev.some((x) => x.id === m.id)) return prev.map((x) => (x.id === m.id ? m : x));
-                return m.status === "hidden" ? prev : [m, ...prev];
+                return [m, ...prev];
             }), () => undefined);
         }
     });
 
     const needle = q.trim().toLowerCase();
-    const base = (all ?? []).filter((m) => inView(view, m) && (!needle
-        || [m.question, m.category, m.source?.event?.title, sectionFor(m)].some((t) => t?.toLowerCase().includes(needle))));
+    const listed = (all ?? []).filter(m => m.status !== "hidden");
+    const searched = listed.filter(m => !needle ||
+        [m.question, m.category, m.source?.event?.title, providerName(m), sectionFor(m), ...m.outcomes].some(t => t?.toLowerCase().includes(needle)));
+    const base = searched.filter(m => view === "all" || marketView(m, now) === view);
     const quickOk = (m: MarketJson) => !quick || QUICK_TEST[quick](m, now);
     const sectionCounts = new Map<Section, number>();
     for (const m of base) if (quickOk(m)) sectionCounts.set(sectionFor(m), (sectionCounts.get(sectionFor(m)) ?? 0) + 1);
-    const inSection = base.filter((m) => !section || sectionFor(m) === section);
-    const shown = inSection.filter(quickOk).sort((a, b) => (Date.parse(a.closeAt) - Date.parse(b.closeAt)) * (view === "results" ? -1 : 1));
-    const groups = section ? [[section, shown] as const]
-        : SECTIONS.map((s) => [s, shown.filter((m) => sectionFor(m) === s)] as const).filter(([, ms]) => ms.length);
-
-    const tradeable = (all ?? []).filter((m) => inView("", m));
-    const sum = (f: (m: MarketJson) => string) => tradeable.reduce((a, m) => a + BigInt(f(m)), 0n);
-    const filtered = !!(needle || quick || section || view);
+    const inSection = base.filter(m => !section || sectionFor(m) === section);
+    const shown = inSection.filter(quickOk).sort((a, b) => compareMarkets(a, b, now));
+    const sprints = shown.filter(m => isSprint(m) && marketView(m, now) === "results");
+    const archive = new Set(sprints.slice(1));
+    const visible = shown.filter(m => !archive.has(m));
+    const open = listed.filter(m => canTradeMarket(m, now));
+    const volume = listed.reduce((total, m) => total + BigInt(m.stats.volumeSats), 0n);
+    const locked = listed.reduce((total, m) => total + BigInt(m.stats.collateralSats), 0n);
+    const filtered = !!(needle || quick || section || view !== "all");
+    const demo = !config.admin && !!config.demoOracleKey && config.devFaucet && config.network === "regtest";
     return (
-        <div className="stack">
-            <section className="hero">
-                <div>
-                    <div className="eyebrow">Bitcoin-settled prediction markets · {config.network}</div>
-                    <h1>Call it. <em>Settle in sats.</em></h1>
-                    <p>Pick a side and bet in sats. Each winning share pays {n(config.unitSats)} sats, backed by bitcoin locked up front. The price is the crowd's odds.</p>
-                    <div className="stats">
-                        <div className="stat"><b>{tradeable.length}</b><span>Live markets</span></div>
-                        <div className="stat"><b>{n(sum((m) => m.stats.volumeSats))}</b><span>Volume (sats)</span></div>
-                        <div className="stat"><b>{n(sum((m) => m.stats.collateralSats))}</b><span>Bitcoin locked (sats)</span></div>
+        <div className="stack board">
+            <section className="board-head">
+                <MarketSkyline/>
+                <div className="board-copy">
+                    <div className="board-kicker">Arkade · {config.network}</div>
+                    <h1>Prediction markets</h1>
+                    <p>Pick a side. Each winning share pays {n(config.unitSats)} {config.testNetwork ? "test sats" : "sats"}.</p>
+                    <div className="row-actions">
+                        <Link className="btn primary" to="/create">Create a market</Link>
+                        {demo && <Link className="btn board-race" to="/demo">Try the race <span aria-hidden="true">↗</span></Link>}
                     </div>
                 </div>
-                <Logo className="art" color="var(--orange-hi)" />
             </section>
+            <dl className="board-totals">
+                <div><dt>Open markets</dt><dd>{all ? n(open.length) : "—"}</dd></div>
+                <div><dt>Sats traded</dt><dd>{all ? n(volume) : "—"}</dd></div>
+                <div><dt>Sats in vaults</dt><dd>{all ? n(locked) : "—"}</dd></div>
+            </dl>
+            <form className="toolbar board-bar" role="search" onSubmit={e => e.preventDefault()}>
+                <div className="board-views" role="group" aria-label="Market status">
+                    {VIEWS.map(([v,l]) => <button key={v} type="button" className="tab" aria-pressed={view === v}
+                        onClick={() => setParam("v", v === "all" ? null : v)}>{l}</button>)}
+                </div>
+                <label className="search"><span className="sr-only">Search</span>
+                    <input type="search" maxLength={100} value={q} onChange={e => setParam("q", e.target.value)} placeholder="Search markets" />
+                </label>
+                <label className="board-filter"><span className="sr-only">Filter by time</span>
+                    <select value={quick ?? ""} onChange={e => setParam("f",e.target.value)}>
+                        <option value="">Any time</option>
+                        {QUICK.map(([k,l]) => <option key={k} value={k}>{l} ({inSection.filter(m => QUICK_TEST[k](m,now)).length})</option>)}
+                    </select>
+                </label>
+            </form>
+            {(sectionCounts.size > 1 || section) &&
             <nav className="rail" aria-label="Sections">
                 <div className="rail-row">
                     {[null, ...SECTIONS].filter((s) => !s || s === section || sectionCounts.has(s)).map((s) => (
@@ -112,53 +136,38 @@ export function Markets() {
                         </button>
                     ))}
                 </div>
-            </nav>
-            <form className="toolbar" role="search" onSubmit={(e) => e.preventDefault()}>
-                <div className="pills" role="group" aria-label="Quick filters">
-                    {QUICK.map(([k, l]) => (
-                        <button key={k} type="button" className={`pill quick q-${k}`} aria-pressed={quick === k} onClick={() => setParam("f", quick === k ? null : k)}>
-                            {l} <span className="count">{inSection.filter((m) => QUICK_TEST[k](m, now)).length}</span>
-                        </button>
-                    ))}
-                </div>
-                <label className="search">
-                    <span className="sr-only">Search</span>
-                    <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search questions, teams, coins" />
-                </label>
-                <div className="pills" role="group" aria-label="Market status">
-                    {VIEWS.map(([v, l]) => (
-                        <button key={v} type="button" className="pill" aria-pressed={view === v} onClick={() => setParam("v", v || null)}>{l}</button>
-                    ))}
-                </div>
-            </form>
+            </nav>}
             {error ? <ErrorBox error={error} onRetry={() => void load()} /> : null}
             {!all ? (error ? null : <div className="grid">{[0, 1, 2, 3, 4, 5].map((k) => <div key={k} className="skeleton" />)}</div>) : shown.length === 0 ? (
-                <p className="state">
-                    {filtered ? "No markets match these filters. " : "No markets yet. "}
-                    {filtered && <button type="button" className="linklike" onClick={() => { setQ(""); navigate(location.pathname, false); }}>Clear filters</button>}
-                    {" "}<Link to="/create">Create one</Link>
-                </p>
+                <section className="board-empty">
+                    <h2>{filtered ? "No matching markets" : "No markets yet"}</h2>
+                    <p>{filtered ? "Try another search or clear the filters to see all markets." : "Create the first market and choose how the result will be decided."}</p>
+                    {filtered ? <button type="button" className="btn" onClick={() => replaceSearch("/markets")}>Clear filters</button>
+                        : <Link className="btn" to="/create">Create a market</Link>}
+                </section>
             ) : (
-                groups.map(([s, ms]) => (
-                    <section key={s} className="sect" aria-labelledby={`sect-${s}`}>
-                        {!section && (
-                            <header className="sect-head">
-                                <h2 id={`sect-${s}`}>{s} <span className="count">{ms.length}</span></h2>
-                                <button type="button" className="linklike" onClick={() => setParam("s", s)}>View {s}</button>
-                            </header>
-                        )}
-                        {section && <h2 id={`sect-${s}`} className="sr-only">{s}</h2>}
-                        <div className="grid">{ms.map((m, i) => <Card key={m.id} m={m} now={now} i={i} />)}</div>
-                    </section>
-                ))
+                <section className="grid" aria-label="Market listings">
+                    {visible.map((m, i) => <Card key={m.id} m={m} now={now} i={i} />)}
+                </section>
             )}
+            {archive.size > 0 && <details className="board-archive">
+                <summary>Earlier sprint results <span className="count">{archive.size}</span></summary>
+                {sprints.slice(1).map(m => <Link key={m.id} to={"/markets/" + enc(m.id)}>
+                    <time dateTime={m.closeAt}>{when(m.closeAt)}</time>
+                    <strong>{m.vault.outcome === "invalid" ? "Split payout" : m.outcomes[m.vault.outcome === "yes" ? 0 : 1] + " won"}</strong>
+                    <span aria-hidden="true">↗</span>
+                </Link>)}
+            </details>}
         </div>
     );
 }
 
 function Card({ m, now, i }: { m: MarketJson; now: number; i: number }) {
     const reason = unavailableReason(m);
-    const chance = chanceOf(m);
+    const prices = [boardPrice(m, 0), boardPrice(m, 1)] as const;
+    const tradable = canTradeMarket(m, now);
+    const result = marketPayout(m);
+    const status = marketTimelineState(m, now);
     const href = `/markets/${enc(m.id)}`;
     const img = safeHref(m.source?.image)?.startsWith("https://") ? m.source!.image! : undefined;
     const live = liveWindow(m, now);
@@ -167,11 +176,11 @@ function Card({ m, now, i }: { m: MarketJson; now: number; i: number }) {
     return (
         <article className="card" style={{ ["--i" as string]: Math.min(i, 12) }}>
             <div className="card-meta">
-                <span className="sect-chip">{sectionFor(m)}</span>
+                <span className="sect-chip">{isSprint(m) ? "Sprint" : sectionFor(m)}</span>
                 <span className={`src p-${m.source?.provider ?? "custom"}`}>{provider ?? "Custom"}</span>
-                {live ? <span className="live-tag">Live</span> : m.status !== "open" && <StatusBadge m={m} />}
+                {tradable ? <span className="live-tag">{live ? "Live" : "Open"}</span> : <span className="badge">{result ? "Resolved" : status.title}</span>}
                 <span className={`cd${m.status === "open" && closeIn > 0 && closeIn < 3_600_000 ? " soon" : ""}`}>
-                    {closeIn > 0 ? <>{live ? "Ends" : "Closes"} <Time t={m.closeAt} now={now} /></> : <>Closed <Time t={m.closeAt} now={now} /></>}
+                    {result && closeIn > 0 ? "Closed early" : closeIn > 0 ? <>{live ? "Ends" : "Closes"} <Time t={m.closeAt} now={now} /></> : <>Closed <Time t={m.closeAt} now={now} /></>}
                 </span>
             </div>
             <div className="card-top">
@@ -188,34 +197,38 @@ function Card({ m, now, i }: { m: MarketJson; now: number; i: number }) {
                 </div>
             )}
             {reason && <div className="reason">{reason}</div>}
-            <div className="odds">
-                {([0, 1] as const).map((k) => <Odd key={k} m={m} k={k} href={href} />)}
-            </div>
-            <PixBar p={chance?.p ?? null} />
+            {result ? <div className="board-payout">
+                {(["yes","no"] as const).map((side, k) => <div key={side} className={side} data-paid={result[side] > 0n}>
+                    {isSprint(m) && <svg viewBox="0 0 170 57" aria-hidden="true"><Racer team={side}/></svg>}
+                    <span>{m.outcomes[k]}</span><strong>{n(result[side])} sats</strong>
+                </div>)}
+            </div> : tradable ? <>
+                <div className="odds">
+                    {([0, 1] as const).map(k => <Odd key={k} m={m} k={k} href={href} price={prices[k]} />)}
+                </div>
+            </> : !reason && <p className="muted small">{status.detail}</p>}
             <div className="foot-line">
-                <span>{n(m.stats.volumeSats)} sats vol · {m.stats.trades} trades</span>
-                {chance?.from === "reference" && <span title={`${provider ?? "Source"} odds, for reference only`}>{provider ?? "Source"} odds</span>}
+                <span>{n(m.stats.volumeSats)} sats traded · {m.stats.trades} {m.stats.trades === 1 ? "trade" : "trades"}</span>
+                {result && <span>Payout per share</span>}
+                {tradable && prices.some(q => q.reference !== null) && <span title={`${provider ?? "Source"} odds, for reference only`}>{provider ?? "Source"} reference</span>}
             </div>
         </article>
     );
 }
 
-function Odd({ m, k, href }: { m: MarketJson; k: 0 | 1; href: string }) {
+function Odd({ m, k, href, price }: { m: MarketJson; k: 0 | 1; href: string; price: ReturnType<typeof boardPrice> }) {
     const o = k === 0 ? "yes" : "no";
     const label = m.outcomes[k];
-    const ask = m.book[o].ask;
-    const unit = Number(m.terms?.unitSats ?? 0);
-    const refs = m.source?.referencePrices;
-    const ref = refs?.find((r) => r.outcome === label)?.price ?? (refs?.[0] && k === 1 ? String(1 - Number(refs[0].price)) : refs?.[0]?.price);
-    const odds = ask && unit > 0 ? `${Math.round((Number(ask) / unit) * 100)}%` : ref ? `${Math.round(Number(ref) * 100)}%` : "—";
-    const soldOut = !ask && !!m.book[k === 0 ? "no" : "yes"].ask;
-    const sub = ask ? `${n(ask)} sats` : soldOut ? "sold out" : ref ? "ref · no offers" : "no offers";
-    const desc = ask ? `${label}: bet at ${n(ask)} sats, ${odds} chance` : `${label}: ${soldOut ? "sold out" : "no offers"}${ref ? `, source odds ${refPct(ref)}` : ""}`;
+    const { ask, reference, fraction } = price;
+    const odds = ask ? pct(ask, m.terms!.unitSats) : reference ? refPct(reference) : "—";
+    const sub = ask ? `${n(ask)} sats` : reference ? "Source only" : "No offers";
+    const desc = ask ? `${label}: bet at ${n(ask)} sats, ${odds} of payout` : `${label}: no offers${reference ? ", source odds " + odds : ""}`;
     return (
         <Link to={m.status === "open" ? `${href}?o=${o}` : href} className={`odd ${k === 0 ? "a" : "b"}${ask ? "" : " dry"}`} label={desc}>
             <span className="lbl">{label}</span>
             <span className="price">{odds}</span>
             <span className="sub">{sub}</span>
+            <PixBar p={fraction} />
         </Link>
     );
 }

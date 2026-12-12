@@ -1,0 +1,28 @@
+pragma arkade ^0.2.0;
+
+library RedStone {
+  function requireQuorum(bytes32 feedId, bytes[5] signers, int quorum, bytes32[5] values, bytes[5] stamps, signature[5] sigs, int round, int threshold, bool atOrAbove) {
+    require(quorum >= 3 && quorum <= 5, "majority");
+    require(signers[0] != signers[1] && signers[0] != signers[2] && signers[0] != signers[3] && signers[0] != signers[4] &&
+      signers[1] != signers[2] && signers[1] != signers[3] && signers[1] != signers[4] &&
+      signers[2] != signers[3] && signers[2] != signers[4] && signers[3] != signers[4], "distinct signers");
+    int total =
+      vote(feedId, signers[0], values[0], stamps[0], sigs[0], round, threshold, atOrAbove) +
+      vote(feedId, signers[1], values[1], stamps[1], sigs[1], round, threshold, atOrAbove) +
+      vote(feedId, signers[2], values[2], stamps[2], sigs[2], round, threshold, atOrAbove) +
+      vote(feedId, signers[3], values[3], stamps[3], sigs[3], round, threshold, atOrAbove) +
+      vote(feedId, signers[4], values[4], stamps[4], sigs[4], round, threshold, atOrAbove);
+    require(total >= quorum, "quorum");
+  }
+
+  private function vote(bytes32 feedId, bytes signer, bytes32 value, bytes stamp, signature sig, int round, int threshold, bool atOrAbove) int {
+    bytes hash = digest(feedId + value + stamp + 0x00000020000001, 4);
+    int count = 0;
+    if (checkSigFromStack(sig, signer, hash) && size(stamp) == 6 &&
+      substr(value, 0, 24) == int2bytes(0, 24) && bytes2int(reverseBytes(stamp)) == round &&
+      (bytes2int(reverseBytes(substr(value, 24, 8))) >= threshold) == atOrAbove) {
+      count = 1;
+    }
+    return count;
+  }
+}

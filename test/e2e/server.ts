@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { generateMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
+import { ARK_URL, ESPLORA_URL } from "./env.js";
 
 export interface TestServer {
     url: string;
@@ -24,8 +25,8 @@ export async function startServer(opts: { port: number; dataDir?: string; env?: 
     const devOracleSecret = opts.env?.DEV_ORACLE_SECRET ?? randomBytes(32).toString("hex");
     const env: Record<string, string> = {
         APM_NETWORK: "regtest", APM_DEPLOYMENT_ID: "apm-regtest-e2e",
-        HOST: "127.0.0.1", ARK_SERVER_URL: "http://localhost:37070", EMULATOR_URL: "http://localhost:37073",
-        ESPLORA_URL: "http://localhost:37000/api", OPERATOR_MNEMONIC: generateMnemonic(wordlist),
+        HOST: "127.0.0.1", ARK_SERVER_URL: ARK_URL,
+        ESPLORA_URL, OPERATOR_MNEMONIC: generateMnemonic(wordlist),
         LP_MNEMONIC: generateMnemonic(wordlist), DEV_ORACLE_SECRET: devOracleSecret,
         DEV_ENDPOINTS: "true", KEEPER_INTERVAL_SECONDS: "3", RENEW_THRESHOLD_SECONDS: "600", WORKERS: "all",
         ...opts.env,

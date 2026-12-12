@@ -83,7 +83,7 @@ export async function registerOffer(d: Deps, req: PostOfferRequest): Promise<Off
     const market = getMarket(d.db, req.marketId);
     const terms = market && marketTerms(market);
     if (!market || !terms) throw new HttpError(404, "market", "unknown or inactive market");
-    if (market.status !== "open") throw new HttpError(409, "market-closed", "market is not open for trading");
+    if (market.status !== "open" || market.close_at * 1000 <= Date.now()) throw new HttpError(409, "market-closed", "market is not open for trading");
     const t = req.terms;
     const outcome: Outcome | undefined = t.assetId === terms.assets.yes ? "yes" : t.assetId === terms.assets.no ? "no" : undefined;
     if (!outcome) throw new HttpError(400, "asset", "offer asset is not a claim of this market");

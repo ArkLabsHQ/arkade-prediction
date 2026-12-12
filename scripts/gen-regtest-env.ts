@@ -12,6 +12,8 @@ const values: Record<string, string> = {
     DEV_ORACLE_SECRET: randomBytes(32).toString("hex"),
     ORACLE_SECRET_KEY: oracle.toString("hex"),
     ORACLE_PUBKEYS: Buffer.from(schnorr.getPublicKey(oracle)).toString("hex"),
+    REGTEST_EXECUTOR_COSIGNER_KEY: randomBytes(32).toString("hex"),
+    REGTEST_EXECUTOR_SEALING_KEY: randomBytes(32).toString("hex"),
 };
 const example = readFileSync(new URL("../.env.regtest.example", import.meta.url), "utf8");
 process.stdout.write(example.replace(/^([A-Z_]+)=<[^>\n]*>$/gm, (_, k: string) => `${k}=${values[k] ?? ""}`));

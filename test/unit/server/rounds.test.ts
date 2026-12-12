@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { RedStonePackage } from "../../../src/core/redstone.js";
 import { run } from "../../../src/server/db.js";
 import { captureTick, neededRounds, storedRound } from "../../../src/server/rounds.js";
@@ -33,5 +33,22 @@ describe("RedStone round capture", () => {
         expect(await captureTick(db, 3, gateway(packages), T + 15_000)).toBe(1);
         expect(storedRound(db, "BTC", T)).toHaveLength(5);
         expect(neededRounds(db, T + 15_000)).toEqual([]);
+    });
+
+    it("backfills an exact missed round from the authenticated history before market timeout", async () => {
+        const db = setup();
+        const at = T + 220_000;
+        const late = packages.map((p) => ({ ...p, timestampMilliseconds: T + 20_000 }));
+        const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ BTC: [...late, ...packages] }));
+        const provider = { url: "https://example.test", apiKey: "test-key" };
+        expect(neededRounds(db, at)).toEqual([]);
+        expect(await captureTick(db, 3, fetcher, at, provider)).toBe(1);
+        expect(String(fetcher.mock.calls[0]?.[0])).toBe(
+            `https://example.test/v2/data-packages/historical-by-data-feeds/redstone-primary-prod/${T}?dataFeedIds=BTC`,
+        );
+        expect(storedRound(db, "BTC", T)).toHaveLength(5);
+        run(db, "UPDATE markets SET timeout_at = ? WHERE id = 'ud'", Math.floor(T / 1000));
+        expect(await captureTick(db, 3, fetcher, T + 330_000, provider)).toBe(0);
+        expect(fetcher).toHaveBeenCalledTimes(1);
     });
 });

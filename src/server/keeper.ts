@@ -1,4 +1,3 @@
-import { SingleKey, networks } from "@arkade-os/sdk";
 import { hex } from "@scure/base";
 import { assetIdOf } from "../core/assets.js";
 import { sha256Hex } from "../core/encoding.js";
@@ -20,6 +19,9 @@ import type { WriterLease } from "./lease.js";
 import { auditGenesis, getMarket, marketTerms, reconcileVault, type Deps, type MarketRow } from "./markets.js";
 import { getOffer, openOffers, recordTrade, refreshOffer, registerOffer } from "./offers.js";
 import { watchedBoxes } from "./boxes.js";
+import { identifyFundedVault } from "../core/audit.js";
+import { Delegations } from "./delegations.js";
+import { certifyRace } from "./demo.js";
 import { quorums } from "./certificates.js";
 import { autoClaim, claimBoxContract } from "../core/claimBox.js";
 import { backoffMs, type Workflow, type Workflows } from "./workflows.js";
@@ -29,7 +31,7 @@ export interface KeeperDeps extends Deps {
     lease: WriterLease;
     operator?: Party;
     lp?: Party;
-    keeperScript: Uint8Array;
+    keeperScript?: Uint8Array;
     log: (msg: string, extra?: Record<string, unknown>) => void;
 }
 
@@ -59,17 +61,23 @@ async function outputsVisible(d: Deps, txid: string): Promise<boolean> {
     return (await d.net.indexer.getVtxos({ outpoints: [{ txid, vout: 0 }] })).vtxos.length > 0;
 }
 
-/** Regtest-only crash injection at workflow boundaries: APM_FAULT=<before-submit|before-finalize|after-submit>:<kind>. */
-function maybeCrash(cfg: { APM_NETWORK: string }, phase: "before-submit" | "before-finalize" | "after-submit", kind: string): void {
-    if (cfg.APM_NETWORK !== "regtest" || process.env.APM_FAULT !== `${phase}:${kind}`) return;
-    console.log(JSON.stringify({ level: "warn", msg: "injected crash", phase, kind }));
+/** Regtest-only crash injection with APM_FAULT=<phase>:<kind>[:<step>]. */
+function maybeCrash(cfg: { APM_NETWORK: string }, phase: "before-submit" | "before-finalize" | "after-submit", kind: string, step?: unknown): void {
+    const target = `${phase}:${kind}`;
+    const fault = process.env.APM_FAULT;
+    if (cfg.APM_NETWORK !== "regtest" || (fault !== target && (typeof step !== "string" || fault !== `${target}:${step}`))) return;
+    console.log(JSON.stringify({ level: "warn", msg: "injected crash", phase, kind, step }));
     process.exit(137);
 }
 
 export class Keeper {
     private running = false;
 
-    constructor(private readonly d: KeeperDeps) {}
+    readonly delegations?: Delegations;
+
+    constructor(private readonly d: KeeperDeps) {
+        this.delegations = Delegations.from(d.cfg);
+    }
 
     /** One pass: refresh authoritative state, plan idempotent workflows, then run due ones in order. */
     async tick(): Promise<void> {
@@ -106,6 +114,7 @@ export class Keeper {
         }
         for (const m of all<MarketRow>(db, "SELECT * FROM markets WHERE vault_phase = 'open' AND terms IS NOT NULL AND close_at <= ?", nowS)) {
             const terms = marketTerms(m);
+            if (terms && m.oracle_policy === "dev-oracle" && !quorums(db, m.id, terms).length) certifyRace(this.d, m, terms);
             const reached = terms && !terms.price && quorums(db, m.id, terms)[0];
             if (terms?.price?.kind === "updown" && signedRounds(db, terms)) wf.enqueue(`resolve-price:${m.id}`, "resolve-price", m.id, {});
             else if (reached) wf.enqueue(`resolve:${m.id}`, "resolve", m.id, { outcome: reached.outcome });
@@ -115,6 +124,7 @@ export class Keeper {
         for (const o of offers) {
             const t: OfferTermsJson = JSON.parse(o.terms);
             if (o.coin && t.expiresAtUnix !== "0" && Number(t.expiresAtUnix) < nowS - 5) {
+                if (this.delegations && t.offerVersion === 3 && !t.legacy) continue;
                 wf.enqueue(`settle:${o.id}:${JSON.parse(o.coin).txid}`, "settle", o.market_id, { offerId: o.id });
             }
         }
@@ -338,21 +348,53 @@ export class Keeper {
 
     private planRenewals(offers: ReturnType<typeof openOffers>, nowS: number, boxes: Awaited<ReturnType<Keeper["boxCoins"]>>): void {
         const horizon = nowS + this.d.cfg.RENEW_THRESHOLD_SECONDS;
-        const due: { kind: "vault" | "offer" | "box"; id: string; outpoint: string }[] = [];
+        type Target = { kind: "vault" | "offer" | "box"; id: string; outpoint: string };
+        const current: Target[] = [], legacy: Target[] = [];
+        const remote = this.delegations;
+        const { net, log } = this.d;
         for (const b of boxes) {
-            if (b.coin.expiresAt && b.coin.expiresAt.getTime() / 1000 < horizon) due.push({ kind: "box", id: b.box.script, outpoint: `${b.coin.txid}:${b.coin.vout}` });
+            const market = getMarket(this.d.db, b.box.market_id);
+            const terms = market && marketTerms(market);
+            if (remote && terms?.vaultVersion === 3) {
+                remote.watch("box:" + b.box.script, () => claimBoxContract(net.ark, terms, {
+                    owner: hex.decode(b.box.owner), ownerScript: hex.decode(b.box.owner_script),
+                }), log);
+                continue;
+            }
+            if (b.coin.expiresAt && b.coin.expiresAt.getTime() / 1000 < horizon) (terms?.vaultVersion === 3 ? current : legacy).push({ kind: "box", id: b.box.script, outpoint: `${b.coin.txid}:${b.coin.vout}` });
         }
         for (const m of all<MarketRow>(this.d.db, "SELECT * FROM markets WHERE vault_outpoint IS NOT NULL AND vault_expires_at IS NOT NULL")) {
-            if (Date.parse(m.vault_expires_at!) / 1000 < horizon) due.push({ kind: "vault", id: m.id, outpoint: m.vault_outpoint! });
+            const terms = marketTerms(m);
+            if (remote && terms?.vaultVersion === 3) {
+                remote.watch("vault:" + m.id + ":" + (m.vault_outcome ?? "open"), () => {
+                    const { vault, resolved } = marketContracts(net.ark, terms);
+                    return m.vault_outcome ? resolved[m.vault_outcome] : vault;
+                }, log);
+                continue;
+            }
+            if (Date.parse(m.vault_expires_at!) / 1000 < horizon) (terms?.vaultVersion === 3 ? current : legacy).push({ kind: "vault", id: m.id, outpoint: m.vault_outpoint! });
         }
         for (const o of offers) {
             const c: CoinJson | null = o.coin ? JSON.parse(o.coin) : null;
-            const exp = c?.expiresAt;
-            if (c && exp && Date.parse(exp) / 1000 < horizon) due.push({ kind: "offer", id: o.id, outpoint: `${c.txid}:${c.vout}` });
+            if (!c) continue;
+            const terms = offerTermsFromJson(JSON.parse(o.terms));
+            const modern = !terms.legacy && terms.offerVersion === 3;
+            if (remote && modern) {
+                const expired = terms.expiresAt > 0n && terms.expiresAt < BigInt(nowS - 5);
+                remote.watch((expired ? "settle:" : "offer:") + o.script, () => offerContract(net.ark, terms), log, expired);
+                continue;
+            }
+            const exp = c.expiresAt;
+            if (exp && Date.parse(exp) / 1000 < horizon) (modern ? current : legacy).push({ kind: "offer", id: o.id, outpoint: `${c.txid}:${c.vout}` });
         }
-        if (due.length === 0) return;
-        const key = sha256Hex(due.map((x) => x.outpoint).sort().join(",")).slice(0, 24);
-        this.d.wf.enqueue(`renew:${key}`, "renew", null, { targets: due.slice(0, 32) });
+        remote?.finishPass();
+        // A single SDK renewal batch cannot mix signer routes.
+        for (const batch of [current, legacy]) {
+            if (!batch.length) continue;
+            const targets = batch.slice(0, 32);
+            const key = sha256Hex(targets.map((x) => x.outpoint).sort().join(",")).slice(0, 24);
+            this.d.wf.enqueue(`renew:${key}`, "renew", null, { targets });
+        }
     }
 
     async execute(wf: Workflow): Promise<void> {
@@ -411,11 +453,11 @@ export class Keeper {
             ...this.d.net.ctx,
             beforeSubmit: ({ txid, inputs }) => {
                 current = this.d.wf.transition(this.d.wf.get(current.id)!, "submitting", { txid, payload: { inputs } });
-                maybeCrash(this.d.cfg, "before-submit", current.kind);
+                maybeCrash(this.d.cfg, "before-submit", current.kind, current.payload.step);
             },
             beforeFinalize: ({ txid, checkpoints }) => {
                 current = this.d.wf.transition(this.d.wf.get(current.id)!, "submitting", { txid, payload: { finalCheckpoints: checkpoints } });
-                maybeCrash(this.d.cfg, "before-finalize", current.kind);
+                maybeCrash(this.d.cfg, "before-finalize", current.kind, current.payload.step);
             },
         };
     }
@@ -544,9 +586,7 @@ export class Keeper {
         if (targets.length === 0) return undefined;
         this.d.wf.transition(this.d.wf.get(wf.id)!, "submitting", { payload: { inputs: targets.map((t) => `${t.coin.txid}:${t.coin.vout}`) } });
         const { commitmentTxid } = await renewCovenantVtxos(
-            { ark: this.d.net.arkProvider, emulator: this.d.net.emulator, indexer: this.d.net.indexer, network: networks[this.d.cfg.APM_NETWORK] },
-            targets,
-            SingleKey.fromRandomBytes().signerSession(),
+            this.d.net.ark, targets, undefined,
             { signal: AbortSignal.timeout(RENEW_DEADLINE_MS) },
         );
         this.d.log("renewed covenant vtxos", { commitmentTxid, count: targets.length });
@@ -578,7 +618,7 @@ export class Keeper {
             // Same price band registerOffer enforces: a price it would reject must not fund an offer first.
             if (price <= 0n || price >= terms.unitSats || sets * price < MIN_BET_SATS || p[`${outcome}Registered`]) continue;
             // Terms written before a failed attempt keep their expiry and price; re-derive them if either has moved and nothing is funded yet.
-            const stale = (t: unknown) => !t || BigInt((t as OfferTermsJson).expiresAtUnix) <= BigInt(nowS + LP_MIN_WINDOW_SECONDS) || (t as OfferTermsJson).priceSats !== String(price);
+            const stale = (t: unknown) => !t || (t as OfferTermsJson).offerVersion !== 3 || BigInt((t as OfferTermsJson).expiresAtUnix) <= BigInt(nowS + LP_MIN_WINDOW_SECONDS) || (t as OfferTermsJson).priceSats !== String(price);
             if (!p[fk] && stale(p[tk])) {
                 p[tk] = offerTermsToJson({
                     side, maker: lpKey, makerScript: lp.script, assetId: terms.assets[outcome], priceSats: price,
@@ -632,7 +672,7 @@ export class Keeper {
         const nowS = Math.floor(Date.now() / 1000);
         if (market.status !== "open" || market.close_at - nowS < LP_MIN_WINDOW_SECONDS) return undefined;
         const qty = BigInt(p.qty as string);
-        if (!p.funded && (!p.terms || BigInt((p.terms as OfferTermsJson).expiresAtUnix) <= BigInt(nowS + LP_MIN_WINDOW_SECONDS))) {
+        if (!p.funded && (!p.terms || (p.terms as OfferTermsJson).offerVersion !== 3 || BigInt((p.terms as OfferTermsJson).expiresAtUnix) <= BigInt(nowS + LP_MIN_WINDOW_SECONDS))) {
             p.terms = offerTermsToJson({
                 side, maker: await lp.identity.xOnlyPublicKey(), makerScript: lp.script, assetId: p.assetId as string, priceSats: BigInt(p.price as string),
                 minFill: minFillFor(BigInt(p.price as string)), expiresAt: lpExpiry(quotesUntil(market), nowS), reserveSats: 330n, exitDelaySeconds: this.d.net.exitDelaySeconds,
@@ -660,7 +700,7 @@ export class Keeper {
         const operator = this.d.operator;
         const market = wf.marketId ? getMarket(this.d.db, wf.marketId) : undefined;
         if (!operator || !market) throw new Error("operator wallet or market missing");
-        let p = wf.payload as { genesisTxid?: string; vaultTxid?: string; inputs?: string[]; signers?: string[] };
+        let p = wf.payload as { vaultVersion?: 1 | 2 | 3; baseSats?: string; genesisTxid?: string; vaultTxid?: string; inputs?: string[]; signers?: string[] };
         // In-flight vault txs reconcile before this runs, so any other CTRL spender is foreign and the genesis can never pass the audit.
         const spender = p.genesisTxid && (await this.d.net.indexer.getVtxos({ outpoints: [{ txid: p.genesisTxid, vout: 0 }] })).vtxos[0]?.arkTxId;
         if (spender && spender !== p.vaultTxid) {
@@ -673,7 +713,7 @@ export class Keeper {
         const oracleThreshold = updown ? PRICE_QUORUM : this.d.cfg.ORACLE_THRESHOLD;
         // The signer set fixes the vault address, so it is chosen once and kept across retries.
         if (updown && !p.signers) {
-            const keys = [...new Set((await latestPackages(updown.feed)).map((pkg) => hex.encode(packageSignerKey(pkg))))].sort();
+            const keys = [...new Set((await latestPackages(updown.feed, fetch, { url: this.d.cfg.REDSTONE_GATEWAY_URL, apiKey: this.d.cfg.REDSTONE_API_KEY })).map((pkg) => hex.encode(packageSignerKey(pkg))))].sort();
             if (keys.length !== PRICE_SIGNER_SLOTS) throw new Error(`RedStone serves ${keys.length} signers for ${updown.feed}, expected ${PRICE_SIGNER_SLOTS}`);
             if (keys.some((key) => !REDSTONE_PRIMARY_SIGNERS.includes(key))) throw new Error("RedStone serves a signer outside the pinned primary-prod set; update REDSTONE_PRIMARY_SIGNERS");
             this.mark(wf, { signers: keys });
@@ -696,21 +736,28 @@ export class Keeper {
             signers: p.signers!.map((k) => hex.decode(k)), quorum: PRICE_QUORUM,
         };
         // Price vaults check no attestation, so their binding only records what was funded.
-        const binding = price
-            ? sha256(new TextEncoder().encode(JSON.stringify({ market: market.id, definitionHash: market.definition_hash, signers: p.signers, updown })))
-            : bindingOf({
-                network: this.d.cfg.APM_NETWORK, arkSigner: this.d.net.ark.serverKey, emulatorSigner: this.d.net.ark.emulatorKey!,
-                marketId: market.id, definition, unitSats: unit, assets, oracleKeys: oracleKeys.map((k) => hex.encode(k)), oracleThreshold, oracleEpoch: this.d.cfg.ORACLE_EPOCH,
-            });
-        const terms: VaultTerms = {
-            assets, unitSats: unit, capSats: BigInt(this.d.cfg.MARKET_BASE_SATS) + unit * BigInt(this.d.cfg.MARKET_CAP_SETS),
-            oracleKeys, oracleThreshold, binding, closeAt: BigInt(market.close_at), timeoutAt: BigInt(market.timeout_at),
-            exitDelaySeconds: this.d.net.exitDelaySeconds, ...(price ? { price } : {}),
+        const configuredBase = BigInt(p.baseSats ?? this.d.cfg.MARKET_BASE_SATS);
+        const makeTerms = (vaultVersion: 1 | 2 | 3, base = configuredBase): VaultTerms => {
+            const binding = price
+                ? sha256(new TextEncoder().encode(JSON.stringify({ market: market.id, definitionHash: market.definition_hash, signers: p.signers, updown })))
+                : bindingOf({
+                    network: this.d.cfg.APM_NETWORK, arkSigner: this.d.net.ark.serverKey, emulatorSigner: this.d.net.ark.emulatorKey!,
+                    vaultVersion, marketId: market.id, definition, unitSats: unit, assets, oracleKeys: oracleKeys.map((k) => hex.encode(k)), oracleThreshold, oracleEpoch: this.d.cfg.ORACLE_EPOCH,
+                });
+            return {
+                vaultVersion, assets, unitSats: unit, capSats: base + unit * BigInt(this.d.cfg.MARKET_CAP_SETS),
+                oracleKeys, oracleThreshold, binding, closeAt: BigInt(market.close_at), timeoutAt: BigInt(market.timeout_at),
+                exitDelaySeconds: this.d.net.exitDelaySeconds, ...(price ? { price } : {}),
+            };
         };
+        const terms = p.vaultTxid && !p.vaultVersion
+            ? await identifyFundedVault(this.d.net, p.genesisTxid!, p.vaultTxid, ([1, 2] as const).flatMap(vaultVersion =>
+                [...new Set([1000n, configuredBase])].map(base => ({ ...makeTerms(vaultVersion, base), vaultVersion }))))
+            : makeTerms(p.vaultVersion ?? 3);
         if (!p.vaultTxid) {
             await waitForAsset(operator, assets.ctrl, 1n);
-            this.mark(wf, { step: "vaultTxid" });
-            const { txid } = await openVault(ctx, operator, terms, 1n, BigInt(this.d.cfg.MARKET_BASE_SATS));
+            this.mark(wf, { step: "vaultTxid", vaultVersion: terms.vaultVersion, baseSats: String(configuredBase) });
+            const { txid } = await openVault(ctx, operator, terms, 1n, configuredBase);
             this.mark(wf, { vaultTxid: txid, step: null, inputs: null, finalCheckpoints: null });
             p = { ...p, vaultTxid: txid };
         }

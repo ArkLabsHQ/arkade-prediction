@@ -1,0 +1,16 @@
+{
+  "name": "@arkade-prediction/spellbook",
+  "version": "0.1.0",
+  "description": "Arkade Language spells for RedStone and Pyth Pro price reports",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./lib/*.ark": "./lib/*.ark"
+  },
+  "files": ["index.mjs", "index.d.ts", "lib"],
+  "engines": { "node": ">=22.12.0" },
+  "publishConfig": { "access": "public" }
+}

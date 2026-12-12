@@ -26,6 +26,7 @@ export interface AttestRequest {
     definition: MarketDefinition;
     assets: MarketAssets;
     unitSats: string;
+    vaultVersion?: 1 | 2 | 3;
     deployment: { network: string; arkSigner: string; emulatorSigner: string };
     epoch: number;
     /** The market's attestor slots and quorum; this attestor's key must be one of them. */
@@ -40,16 +41,16 @@ const secret = fileOr("ORACLE_SECRET_KEY");
 if (!secret || !/^[0-9a-f]{64}$/.test(secret)) throw new Error("ORACLE_SECRET_KEY(_FILE) must be 32-byte hex");
 const network = env.APM_NETWORK ?? "";
 if (!(network in networks)) throw new Error("APM_NETWORK must name an Arkade network");
-// Pins are optional: the operator key is read from the Ark server, the emulator key is the SDK's network pin.
 const arkServer = env.ARK_SERVER_URL || defaultEndpoints(network).arkServer;
-const liveSigner = arkServer ? (await new RestArkProvider(arkServer).getInfo()).signerPubkey.slice(-64) : undefined;
+const operatorKey = arkServer ? (await new RestArkProvider(arkServer).getInfo()).signerPubkey : undefined;
+const liveSigner = operatorKey?.slice(-64);
 if (env.ARK_SIGNER_XONLY && liveSigner && env.ARK_SIGNER_XONLY !== liveSigner) {
     throw new Error(`Ark server reports signer ${liveSigner}, pinned ${env.ARK_SIGNER_XONLY}`);
 }
 const pins = {
     network,
     arkSigner: env.ARK_SIGNER_XONLY || liveSigner || "",
-    emulatorSigner: resolveEmulatorPubkey(networks[network as keyof typeof networks], env.EMULATOR_PUBKEY || undefined),
+    emulatorSigner: env.EMULATOR_PUBKEY || (env.EMULATOR_URL ? resolveEmulatorPubkey(networks[network as keyof typeof networks]) : operatorKey ?? env.ARK_SIGNER_XONLY ?? ""),
 };
 if (!/^[0-9a-f]{64}$/.test(pins.arkSigner)) throw new Error("set ARK_SERVER_URL (or ARK_SIGNER_XONLY) so the attestor knows the operator key");
 const epoch = Number(env.ORACLE_EPOCH ?? 1);
@@ -104,6 +105,7 @@ app.post("/attest", async (c) => {
         return c.json({ error: "deployment does not match this attestor's pins", code: "deployment" }, 400);
     }
     if (req.epoch !== epoch) return c.json({ error: `epoch ${req.epoch} is not served (current ${epoch})`, code: "epoch" }, 400);
+    if (req.vaultVersion !== undefined && ![1, 2, 3].includes(req.vaultVersion)) return c.json({ error: "unsupported vault version", code: "version" }, 400);
     const refused = attestorSetProblem(req, pubkey);
     if (refused) return c.json(refused, 400);
     const keys = req.oracle.keys;
@@ -131,6 +133,7 @@ app.post("/attest", async (c) => {
     const vector = { numerators: evidence.vector!.numerators, denominator: evidence.vector!.denominator };
     const outcome = outcomeOfVector(vector);
     const binding = bindingOf({
+        vaultVersion: req.vaultVersion ?? 2,
         network: pins.network, arkSigner: hex.decode(pins.arkSigner), emulatorSigner: hex.decode(pins.emulatorSigner),
         marketId: req.marketId, definition: req.definition, unitSats: BigInt(req.unitSats), assets: req.assets,
         oracleKeys: keys, oracleThreshold: req.oracle.threshold, oracleEpoch: epoch,

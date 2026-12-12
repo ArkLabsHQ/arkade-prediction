@@ -7,7 +7,6 @@ import {
     InMemoryContractRepository,
     InMemoryWalletRepository,
     RestArkProvider,
-    RestEmulatorProvider,
     RestIndexerProvider,
     SingleKey,
     Wallet,
@@ -19,15 +18,13 @@ import type { ContractArtifact } from "../../src/core/programs.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 
-export const ARK_URL = process.env.APM_ARK_URL ?? "http://localhost:37070";
-export const EMULATOR_URL = process.env.APM_EMULATOR_URL ?? "http://localhost:37073";
-export const ESPLORA_URL = process.env.APM_ESPLORA_URL ?? "http://localhost:37000/api";
-const PREFIX = process.env.APM_CONTAINER_PREFIX ?? "apm-";
+export const ARK_URL = process.env.APM_ARK_URL ?? "http://127.0.0.1:41070";
+export const ESPLORA_URL = process.env.APM_ESPLORA_URL ?? "http://127.0.0.1:41000/api";
+const PREFIX = process.env.APM_CONTAINER_PREFIX ?? "apm-auto-";
 const STACK_ENV = new URL("../../infra/regtest/stack.env", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 
 export const arkProvider = new RestArkProvider(ARK_URL);
 export const indexerProvider = new RestIndexerProvider(ARK_URL);
-export const emulatorProvider = new RestEmulatorProvider(EMULATOR_URL);
 
 export function arkdCli(...args: string[]): string {
     return execFileSync("docker", ["exec", `${PREFIX}arkd`, ...args], { encoding: "utf8" }).trim();
@@ -85,7 +82,7 @@ export async function faucet(address: string, amount: number): Promise<void> {
 }
 
 /**
- * The emulator answers every refusal with an opaque gRPC "internal error", so a bare rejection proves
+ * The signer can answer a refusal with an opaque gRPC "internal error", so a bare rejection proves
  * nothing. Require its log to show an Arkade script failure emitted while this call ran.
  */
 export async function expectCovenantRejection(attempt: Promise<unknown>, label: string): Promise<string> {
@@ -95,9 +92,10 @@ export async function expectCovenantRejection(attempt: Promise<unknown>, label: 
         (err: unknown) => err,
     );
     if (outcome === undefined) throw new Error(`${label}: spend was accepted but must be refused`);
-    // Under load the emulator's log line can reach `docker logs` after its error reached us.
+    if (/failed to execute arkade script/i.test(String(outcome))) return String(outcome);
+    // Under load the signer's log line can reach `docker logs` after its error reached us.
     for (let i = 0; i < 20; i++) {
-        const r = spawnSync("docker", ["logs", `${PREFIX}emulator`, "--since", since], { encoding: "utf8" });
+        const r = spawnSync("docker", ["logs", `${PREFIX}arkd-signer`, "--since", since], { encoding: "utf8" });
         const line = `${r.stdout}\n${r.stderr}`.split("\n").reverse().find((l) => l.includes("failed to execute arkade script"));
         if (line) return line;
         await new Promise((resolve) => setTimeout(resolve, 500));
@@ -122,7 +120,7 @@ export async function newWallet(secret = randomBytes(32)) {
     const identity = SingleKey.fromPrivateKey(secret);
     const wallet = await Wallet.create({
         identity,
-        arkServerUrl: ARK_URL,
+        arkProvider, indexerProvider, walletMode: "static",
         onchainProvider: new EsploraProvider(ESPLORA_URL, { forcePolling: true, pollingInterval: 2000 }),
         storage: {
             walletRepository: new InMemoryWalletRepository(),
@@ -136,7 +134,6 @@ export async function newWallet(secret = randomBytes(32)) {
 export async function connectArkade(identity?: SingleKey) {
     return arkade.Arkade.connect({
         arkade: arkProvider,
-        emulator: emulatorProvider,
         indexer: indexerProvider,
         network: networks.regtest,
         ...(identity ? { identity } : {}),

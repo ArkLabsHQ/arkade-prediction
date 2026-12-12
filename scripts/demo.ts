@@ -1,4 +1,4 @@
-// Deterministic end-to-end demo against a running app (default http://127.0.0.1:37400) and the regtest stack.
+// Deterministic end-to-end demo against a running app and the regtest stack.
 // Every step is a real Arkade transaction; results are re-read from the API/indexer, never assumed.
 import "../src/node/eventsource.js";
 import { readFileSync } from "node:fs";
@@ -14,9 +14,9 @@ import { faucetTrader, postBid, registeredMarket } from "../test/e2e/flows.js";
 import { network } from "../test/e2e/market.js";
 import type { TestServer } from "../test/e2e/server.js";
 
-const base = process.env.APM_URL ?? "http://127.0.0.1:37400";
+const base = process.env.APM_URL ?? "http://127.0.0.1:41900";
 const envFile = process.env.APM_ENV_FILE ?? ".env.regtest";
-const adminBase = process.env.APM_ADMIN_URL ?? "http://127.0.0.1:37499";
+const adminBase = process.env.APM_ADMIN_URL ?? "http://127.0.0.1:41901";
 const api: TestServer["api"] = async (path, init = {}) => {
     const headers = new Headers(init.headers);
     if (init.body) headers.set("content-type", "application/json");

@@ -5,7 +5,9 @@ import buyOfferV1Artifact from "../../contracts/legacy/buy_offer.v1.json" with {
 import { DUST_SATS } from "./arkadeTx.js";
 import { assetScriptArgs } from "./assets.js";
 import type { ArkadeClient, Contract } from "./market.js";
-import { loadProgram, type ContractArtifact } from "./programs.js";
+import sellOfferV2Artifact from "../../contracts/legacy/sell_offer.v2.json" with { type: "json" };
+import buyOfferV2Artifact from "../../contracts/legacy/buy_offer.v2.json" with { type: "json" };
+import { exitSequence, instantiate, loadProgram, type ContractArtifact } from "./programs.js";
 
 export const OFFER_PROGRAMS = {
     sell: loadProgram(sellOfferArtifact as ContractArtifact),
@@ -13,6 +15,10 @@ export const OFFER_PROGRAMS = {
 };
 
 /** Offers funded before the 330-sat fill rules: they can be cancelled, settled or repriced, never filled. */
+const V2_PROGRAMS = {
+    sell: loadProgram(sellOfferV2Artifact as ContractArtifact),
+    buy: loadProgram(buyOfferV2Artifact as ContractArtifact),
+};
 const LEGACY_PROGRAMS = {
     sell: loadProgram(sellOfferV1Artifact as ContractArtifact),
     buy: loadProgram(buyOfferV1Artifact as ContractArtifact),
@@ -36,6 +42,7 @@ export interface OfferTerms {
     /** Buy offers: sats that must remain as carrier. */
     reserveSats: bigint;
     exitDelaySeconds: bigint;
+    offerVersion?: 2 | 3;
     legacy?: boolean;
 }
 
@@ -52,12 +59,12 @@ export function offerContract(ark: ArkadeClient, t: OfferTerms): Contract {
         price: t.priceSats,
         minFill: t.minFill,
         expiresAt: t.expiresAt,
-        exit: t.exitDelaySeconds,
+        exit: t.legacy || t.offerVersion === 2 ? t.exitDelaySeconds : exitSequence(t.exitDelaySeconds),
     };
-    const programs = t.legacy ? LEGACY_PROGRAMS : OFFER_PROGRAMS;
+    const programs = t.legacy ? LEGACY_PROGRAMS : t.offerVersion === 2 ? V2_PROGRAMS : OFFER_PROGRAMS;
     return t.side === "sell"
-        ? ark.contract(programs.sell, common)
-        : ark.contract(programs.buy, { ...common, reserve: t.reserveSats });
+        ? instantiate(ark, programs.sell, common)
+        : instantiate(ark, programs.buy, { ...common, reserve: t.reserveSats });
 }
 
 /** Smallest bet or offer, in sats. */

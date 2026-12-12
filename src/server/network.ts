@@ -20,30 +20,25 @@ export interface NetworkHandle {
     ark: Awaited<ReturnType<typeof arkade.Arkade.connect>>;
     arkProvider: RestArkProvider;
     indexer: RestIndexerProvider;
-    emulator: RestEmulatorProvider;
+    emulator?: RestEmulatorProvider;
     info: Awaited<ReturnType<RestArkProvider["getInfo"]>>;
     emulatorPubkey: string;
     exitDelaySeconds: bigint;
 }
 
-/**
- * Connects and checks the operator/emulator identity against independently configured pins. The emulator's
- * self-reported key is compared, never adopted: covenants commit to the pinned key.
- */
 export async function connectNetwork(cfg: Config): Promise<NetworkHandle> {
     const arkProvider = new RestArkProvider(cfg.ARK_SERVER_URL);
     const indexer = new RestIndexerProvider(cfg.ARK_SERVER_URL);
-    const emulator = new RestEmulatorProvider(cfg.EMULATOR_URL);
+    const emulator = cfg.EMULATOR_URL ? new RestEmulatorProvider(cfg.EMULATOR_URL) : undefined;
     const info = await arkProvider.getInfo();
     if (info.network !== cfg.APM_NETWORK) throw new Error(`arkd reports network ${info.network}, configured ${cfg.APM_NETWORK}`);
     if (cfg.ARK_SIGNER_PUBKEY && info.signerPubkey !== cfg.ARK_SIGNER_PUBKEY) {
         throw new Error(`arkd signer ${info.signerPubkey} != pinned ${cfg.ARK_SIGNER_PUBKEY}`);
     }
     const network = networks[cfg.APM_NETWORK];
-    const emulatorPubkey = resolveEmulatorPubkey(network, cfg.EMULATOR_PUBKEY);
-    const emuInfo = await emulator.getInfo();
-    if (emuInfo.signerPubkey !== emulatorPubkey) {
-        throw new Error(`emulator reports signer ${emuInfo.signerPubkey}, pinned ${emulatorPubkey}`);
+    const emulatorPubkey = emulator ? resolveEmulatorPubkey(network, cfg.EMULATOR_PUBKEY) : info.signerPubkey;
+    if (emulator && (await emulator.getInfo()).signerPubkey !== emulatorPubkey) {
+        throw new Error("legacy emulator does not match the pinned key");
     }
     const exitDelaySeconds = BigInt(info.unilateralExitDelay);
     if (exitDelaySeconds < 512n || exitDelaySeconds % 512n !== 0n) {
@@ -58,7 +53,9 @@ export async function partyFromMnemonic(cfg: Config, mnemonic: string): Promise<
     const identity = MnemonicIdentity.fromMnemonic(mnemonic, { isMainnet: false });
     const wallet = await Wallet.create({
         identity,
-        arkServerUrl: cfg.ARK_SERVER_URL,
+        arkProvider: new RestArkProvider(cfg.ARK_SERVER_URL),
+        indexerProvider: new RestIndexerProvider(cfg.ARK_SERVER_URL),
+        walletMode: "static",
         onchainProvider: new EsploraProvider(cfg.ESPLORA_URL),
         storage: { walletRepository: new InMemoryWalletRepository(), contractRepository: new InMemoryContractRepository() },
         settlementConfig: false,

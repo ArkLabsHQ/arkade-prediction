@@ -1,42 +1,52 @@
-// Compile contracts/src/*.ark with the pinned arkadec. `--check` recompiles to a temp dir and fails
-// if any committed artifact's fingerprint differs (fingerprint covers source, ABI and scripts).
-// Install the pinned compiler: cargo install --git https://github.com/arkade-os/compiler
-//   --rev e9703e7ac69db73439fb725643831c7072518a17 --locked arkade-compiler --root .tools/arkadec
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { CompileError, compile } from "@arkade-os/sdk/compiler";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { PythPro, RedStone } from "../packages/spellbook/index.mjs";
 
-const root = new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
-const exe = process.platform === "win32" ? "arkadec.exe" : "arkadec";
-const arkadec =
-    process.env.ARKADEC ?? [join(root, "..", ".tools", "arkadec", "bin", exe)].find(existsSync) ?? "arkadec";
+const compilerVersion = "0.2.0";
+const root = new URL("./", import.meta.url);
+const src = new URL("src/", root);
+const artifacts = new URL("artifacts/", root);
+const zk = new URL("../test/fixtures/zk/", root);
 const check = process.argv.includes("--check");
-const outDir = check ? mkdtempSync(join(tmpdir(), "apm-artifacts-")) : join(root, "artifacts");
+const spells = { ...PythPro.files, ...RedStone.files };
+const readSource = (dir, filename) => readFileSync(new URL(filename, dir), "utf8").replaceAll("\r\n", "\n");
+const marketVault = readSource(src, "market_vault.ark");
+const oracles = "pubkey[3] oracles,";
+if (marketVault.split(oracles).length !== 2) throw new Error("market_vault.ark must declare one Schnorr oracle array");
 
-// Vault for attestor sets with ECDSA keys (34-byte 0x10/0x11 + compressed): one declaration differs, so it is
-// derived rather than kept as a second copy of the source.
-const variantDir = mkdtempSync(join(tmpdir(), "apm-variants-"));
-const vault = readFileSync(join(root, "src", "market_vault.ark"), "utf8");
-if (!vault.includes("pubkey[3] oracles,")) throw new Error("market_vault.ark: attestor declaration not found");
-writeFileSync(join(variantDir, "market_vault_anykey.ark"), vault.replace("pubkey[3] oracles,", "bytes[3] oracles,"));
 const sources = [
-    ...readdirSync(join(root, "src")).filter((f) => f.endsWith(".ark")).map((f) => join(root, "src", f)),
-    join(variantDir, "market_vault_anykey.ark"),
+    ...readdirSync(src).filter((entry) => entry.endsWith(".ark")).map((entry) => [entry, readSource(src, entry), artifacts]),
+    ["market_vault_anykey.ark", marketVault.replace(oracles, "bytes[3] oracles,"), artifacts],
+    ...["sp1_groth16.ark", "zk_market_vault.ark"].map((entry) => [entry, readSource(zk, entry), zk]),
 ];
 
-let failed = false;
-for (const src of sources) {
-    const name = basename(src, ".ark");
-    const out = join(outDir, `${name}.json`);
-    execFileSync(arkadec, [src, "-o", out], { stdio: ["ignore", "ignore", "inherit"] });
-    if (!check) continue;
-    const fresh = JSON.parse(readFileSync(out, "utf8")).fingerprint;
-    const committedPath = join(root, "artifacts", `${name}.json`);
-    const committed = existsSync(committedPath) ? JSON.parse(readFileSync(committedPath, "utf8")).fingerprint : "missing";
-    if (fresh !== committed) {
-        failed = true;
-        console.error(`${name}: committed ${committed} != compiled ${fresh}`);
-    } else console.log(`${name}: ${fresh}`);
+const stable = ({ updatedAt, ...artifact }) => artifact;
+const built = [];
+for (const [entry, source, output] of sources) {
+    try {
+        const { artifact, diagnostics } = await compile(
+            { entry, files: { [entry]: source, ...spells } },
+            { singleOperatorKey: true, debug: false },
+        );
+        if (artifact.compiler.version !== compilerVersion) throw new Error(`expected arkadec ${compilerVersion}`);
+        const file = new URL(entry.replace(/\.ark$/, ".json"), output);
+        built.push({ artifact, file, entry });
+        if (process.argv.includes("--diagnostics")) {
+            for (const diagnostic of diagnostics) console.error(`${entry}: ${diagnostic.message}`);
+        }
+    } catch (error) {
+        if (error instanceof CompileError) {
+            for (const diagnostic of error.diagnostics) console.error(`${entry}: ${diagnostic.message}`);
+        }
+        throw error;
+    }
 }
-if (failed) process.exit(1);
+
+for (const { artifact, file, entry } of built) {
+    if (!check) writeFileSync(file, JSON.stringify(artifact, null, 2) + "\n");
+    if (!isDeepStrictEqual(stable(JSON.parse(readFileSync(file, "utf8"))), stable(artifact))) {
+        console.error(`${entry}: committed artifact differs from compiled output`);
+        process.exitCode = 1;
+    } else console.log(`${entry}: ${artifact.codeHash}`);
+}

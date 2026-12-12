@@ -1,4 +1,4 @@
-pragma arkade ^0.1.0;
+pragma arkade ^0.2.0;
 
 // Holds one owner's claims for one market so they survive the owner being offline: a keeper may renew
 // the box and, once the market has resolved, redeem it. Redemption burns every claim against a resolved
@@ -13,23 +13,24 @@ contract ClaimBox(
 ) {
   function claim() {
     require(this.activeInputIndex == 1 && tx.numInputs == 2, "layout");
+    let vault = tx.inputs[0].script;
+    let payout = tx.outputs[1].script;
     require(
-      tx.inputs[0].scriptPubKey == resolvedYes || tx.inputs[0].scriptPubKey == resolvedNo || tx.inputs[0].scriptPubKey == resolvedInvalid,
+      vault.program == resolvedYes || vault.program == resolvedNo || vault.program == resolvedInvalid,
       "not a resolved vault of this market"
     );
-    require(tx.outputs[1].scriptPubKey == ownerProgram, "owner");
-    require(tx.outputs[1].witnessVersion == 1, "owner version");
+    require(vault.version == 1 && tx.outputs[0].script == vault, "vault continuation");
+    require(payout.program == ownerProgram && payout.version == 1, "owner");
     require(tx.outputs[1].value >= tx.inputs[0].value - tx.outputs[0].value + tx.input.current.value, "payout");
     require(tx.outputs[1].assets.length == 0, "claims must be burned");
   }
 
   function renew() {
-    require(tx.version == 2, "intent only");
-    require(this.tunnel(this.activeInputIndex - 1), "tunnel");
+    requireRenewal();
   }
 
   function withdraw(signature ownerSig, signature serverSig) tapscript {
-    require(checkMultisig([owner, server], [ownerSig, serverSig]));
+    require(checkMultisig([owner, operator], [ownerSig, serverSig]));
   }
 
   function unilateral(signature ownerSig) tapscript {

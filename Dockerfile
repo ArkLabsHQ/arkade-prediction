@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # One image serves the UI/API, runs the single-writer workflows, and (with another command) the attestor.
-FROM node:24.16.0-bookworm-slim@sha256:2c87ef9bd3c6a3bd4b472b4bec2ce9d16354b0c574f736c476489d09f560a203 AS base
+ARG NODE_IMAGE=node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c
+FROM ${NODE_IMAGE} AS base
 ENV PNPM_HOME=/pnpm PATH=/pnpm:$PATH CI=true
 RUN corepack enable
 WORKDIR /app
@@ -13,6 +14,7 @@ FROM deps AS build
 COPY tsconfig.json vite.config.ts index.html ./
 COPY contracts/artifacts ./contracts/artifacts
 COPY contracts/legacy ./contracts/legacy
+COPY packages ./packages
 COPY src ./src
 RUN pnpm exec tsc --noEmit -p . && pnpm run build
 
@@ -20,7 +22,7 @@ FROM base AS prod-deps
 COPY package.json pnpm-lock.yaml ./
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile --prod
 
-FROM node:24.16.0-bookworm-slim@sha256:2c87ef9bd3c6a3bd4b472b4bec2ce9d16354b0c574f736c476489d09f560a203 AS runtime
+FROM ${NODE_IMAGE} AS runtime
 ENV NODE_ENV=production DATA_DIR=/data PORT=37400 HOST=0.0.0.0
 WORKDIR /app
 COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules

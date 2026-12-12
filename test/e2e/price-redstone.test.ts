@@ -4,12 +4,19 @@ import { hex } from "@scure/base";
 import { execute, issueMarketAssets, mintSets, openVault, redeemAll, resolvePriceMarket, walletParty, contractCoin, type Ctx } from "../../src/core/actions.js";
 import { PROGRAMS, marketContracts, type VaultTerms } from "../../src/core/market.js";
 import { assetScriptArgs } from "../../src/core/assets.js";
-import { feedIdBytes, latestPackages, packageSignerKey, priceReport, type RedStonePackage } from "../../src/core/redstone.js";
+import { feedIdBytes, packageSignerKey, priceReport, type RedStonePackage } from "../../src/core/redstone.js";
 import { connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, spendableAt, waitFor } from "./env.js";
 import { network, walletSend } from "./market.js";
+import { liveBtcPackages } from "./redstone-env.js";
+
+const recordedBtcPackages = (): RedStonePackage[] =>
+    JSON.parse(readFileSync(new URL("../fixtures/redstone/btc-packages.json", import.meta.url), "utf8")).BTC;
 
 describe("price market settled by RedStone's own signatures", () => {
-    it("resolves on live signed BTC prices and refuses the wrong side, a tampered price and a short quorum", { timeout: 600_000 }, async () => {
+    it.each([
+        { source: "live", packagesFor: liveBtcPackages },
+        { source: "recorded", packagesFor: recordedBtcPackages },
+    ])("resolves on $source signed BTC prices and refuses the wrong side, a tampered price and a short quorum", { timeout: 600_000 }, async ({ packagesFor }) => {
         const ark = await connectArkade();
         const ctx: Ctx = { ark, net: network(ark), indexer: indexerProvider };
         const w = await newWallet();
@@ -17,7 +24,7 @@ describe("price market settled by RedStone's own signatures", () => {
         await waitFor(async () => (await w.wallet.getBalance()).available >= 30_000, { what: "funded" });
         const party = await walletParty(w.wallet, w.identity);
 
-        const packages = await latestPackages("BTC");
+        const packages = await packagesFor();
         const signers = packages.map(packageSignerKey);
         const round = BigInt(packages[0]!.timestampMilliseconds);
         const report = priceReport("BTC", packages, signers, round);
@@ -67,7 +74,7 @@ describe("price market settled by RedStone's own signatures", () => {
         await waitFor(async () => (await w.wallet.getBalance()).available >= 30_000, { what: "funded" });
         const party = await walletParty(w.wallet, w.identity);
         // Real signed packages captured from the gateway: three nodes at 82288.14, one at 82289.77, one at 82291.12.
-        const packages: RedStonePackage[] = JSON.parse(readFileSync(new URL("../fixtures/redstone/btc-packages.json", import.meta.url), "utf8")).BTC;
+        const packages = recordedBtcPackages();
         const signers = packages.map(packageSignerKey);
         const ts = BigInt(packages[0]!.timestampMilliseconds);
         const report = priceReport("BTC", packages, signers, ts);
@@ -112,7 +119,7 @@ describe("price market settled by RedStone's own signatures", () => {
         await faucet(await w.wallet.getAddress(), 30_000);
         await waitFor(async () => (await w.wallet.getBalance()).available >= 30_000, { what: "funded" });
         const party = await walletParty(w.wallet, w.identity);
-        const packages: RedStonePackage[] = JSON.parse(readFileSync(new URL("../fixtures/redstone/btc-packages.json", import.meta.url), "utf8")).BTC;
+        const packages = recordedBtcPackages();
         const signers = packages.map(packageSignerKey);
         const ts = BigInt(packages[0]!.timestampMilliseconds);
         const report = priceReport("BTC", packages, signers, ts);

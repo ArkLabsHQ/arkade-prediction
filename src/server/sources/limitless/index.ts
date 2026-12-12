@@ -46,6 +46,7 @@ export interface LimitlessProviderOptions {
 
 type Problem = { code: string; reason: string };
 type Prep = { oracle: string; questionId: string } | null;
+type TimedHeader = ReturnType<typeof timedHeader>;
 type Group = { title: string; slug: string; raw: Rec };
 const isoMs = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v < 8.64e15 ? new Date(v).toISOString() : null);
 
@@ -203,24 +204,55 @@ export function createLimitlessProvider(opts: LimitlessProviderOptions): MarketS
     const api = (path: string) => ctf.retry(() => ctf.getJson(`${apiUrl}${path}`, undefined, path.split("?")[0]));
 
     const preps = new Map<string, Prep>();
-    let anchor: { at: number; number: bigint; timestamp: bigint } | null = null;
+    let anchor: (TimedHeader & { at: number }) | null = null;
+    const blockTag = (height: bigint) => `0x${height.toString(16)}`;
+    async function heightAt(timestamp: bigint, tip: TimedHeader) {
+        let low = 0n;
+        let high = tip.number;
+        while (low < high) {
+            const mid = (low + high) / 2n;
+            const block = await anyRpc("eth_getBlockByNumber", [blockTag(mid), false], (response) => {
+                const h = timedHeader(response);
+                if (h.number !== mid) throw new Error(`requested Base block ${mid}, received ${h.number}`);
+                return h;
+            });
+            if (block.timestamp < timestamp) low = mid + 1n;
+            else high = mid;
+        }
+        return low;
+    }
+
+    async function scanPreparation(conditionId: string, height: bigint, finalized: bigint): Promise<Prep> {
+        const from = height > BigInt(LOOKBACK_BLOCKS) ? height - BigInt(LOOKBACK_BLOCKS) : 0n;
+        const end = height + BigInt(LOOKAHEAD_BLOCKS);
+        const to = end < finalized ? end : finalized;
+        const span = BigInt(logSpan);
+        for (let a = from; a <= to; a += span) {
+            const b = a + span - 1n < to ? a + span - 1n : to;
+            const filter = { address: LIMITLESS_CTF, fromBlock: blockTag(a), toBlock: blockTag(b), topics: [CONDITION_PREPARATION, conditionId] };
+            const found = await anyRpc("eth_getLogs", [filter], preparationOf(conditionId));
+            if (found) return found;
+        }
+        return null;
+    }
+
     /** Not trusted as such: identityProblem re-derives conditionId from the allowlisted oracle and this questionId. */
     async function preparation(conditionId: string, createdAt: unknown): Promise<Prep> {
         if (preps.has(conditionId)) return preps.get(conditionId)!;
         const created = typeof createdAt === "string" ? Date.parse(createdAt) : NaN;
         if (!Number.isFinite(created)) return null;
         if (!anchor || Date.now() - anchor.at > 60_000) anchor = { at: Date.now(), ...(await anyRpc("eth_getBlockByNumber", ["finalized", false], timedHeader)) };
-        const est = anchor.number - (anchor.timestamp - BigInt(Math.floor(created / 1000))) / 2n;
-        const span = BigInt(logSpan);
-        const to = est + BigInt(LOOKAHEAD_BLOCKS) < anchor.number ? est + BigInt(LOOKAHEAD_BLOCKS) : anchor.number;
-        let found: Prep = null;
-        for (let a = est - BigInt(LOOKBACK_BLOCKS); a <= to && !found; a += span) {
-            const b = a + span - 1n < to ? a + span - 1n : to;
-            const filter = { address: LIMITLESS_CTF, fromBlock: `0x${a.toString(16)}`, toBlock: `0x${b.toString(16)}`, topics: [CONDITION_PREPARATION, conditionId] };
-            found = await anyRpc("eth_getLogs", [filter], preparationOf(conditionId));
+        const tip = anchor;
+        const timestamp = BigInt(Math.floor(created / 1000));
+        const rough = tip.number - (tip.timestamp - timestamp) / 2n;
+        let height = rough < 0n ? 0n : rough > tip.number ? tip.number : rough;
+        let found = await scanPreparation(conditionId, height, tip.number);
+        if (!found && timestamp <= tip.timestamp) {
+            const at = await heightAt(timestamp, tip);
+            if (at !== height) found = await scanPreparation(conditionId, at, tip.number);
+            height = at;
         }
-        // A miss is cached only once the window is finalized, so a not-yet-finalized preparation is retried.
-        if (found || to === est + BigInt(LOOKAHEAD_BLOCKS)) preps.set(conditionId, found);
+        if (found || height + BigInt(LOOKAHEAD_BLOCKS) <= tip.number) preps.set(conditionId, found);
         return found;
     }
 

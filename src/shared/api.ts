@@ -16,7 +16,7 @@ export interface ConfigJson {
     network: string;
     deploymentId: string;
     arkServerUrl: string;
-    emulatorUrl: string;
+    emulatorUrl?: string;
     esploraUrl: string;
     arkSignerPubkey: string;
     emulatorPubkey: string;
@@ -24,6 +24,8 @@ export interface ConfigJson {
     unitSats: string;
     exitDelaySeconds: string;
     devFaucet: boolean;
+    autoClaim?: boolean;
+    demoOracleKey?: string;
     testNetwork: boolean;
     /** Served by the admin listener (ADMIN_PORT). */
     admin: boolean;
@@ -32,6 +34,7 @@ export interface ConfigJson {
 }
 
 export interface MarketTermsJson {
+    vaultVersion?: 1 | 2 | 3;
     assets: { ctrl: string; yes: string; no: string };
     unitSats: string;
     capSats: string;
@@ -107,6 +110,7 @@ export interface MarketJson {
 }
 
 export interface OfferTermsJson {
+    offerVersion?: 2 | 3;
     side: Side;
     maker: string;
     makerScript: string;
@@ -227,8 +231,10 @@ export interface PostOfferRequest {
 export const big = (s: string) => BigInt(s);
 
 export function termsFromJson(t: MarketTermsJson): VaultTerms {
+    if (t.vaultVersion !== undefined && ![1, 2, 3].includes(t.vaultVersion)) throw new Error("unsupported vault version");
     if (!Array.isArray(t.oracleKeys)) throw new Error("market terms use the retired single-attestor vault template");
     return {
+        vaultVersion: t.vaultVersion ?? 2,
         assets: t.assets,
         unitSats: big(t.unitSats),
         capSats: big(t.capSats),
@@ -258,6 +264,7 @@ function priceToJson(p: PriceTerms): PriceTermsJson {
 
 export function termsToJson(t: VaultTerms): MarketTermsJson {
     return {
+        vaultVersion: t.vaultVersion ?? 3,
         assets: t.assets,
         unitSats: t.unitSats.toString(),
         capSats: t.capSats.toString(),
@@ -272,7 +279,9 @@ export function termsToJson(t: VaultTerms): MarketTermsJson {
 }
 
 export function offerTermsFromJson(t: OfferTermsJson): OfferTerms {
+    if (t.offerVersion !== undefined && ![2, 3].includes(t.offerVersion)) throw new Error("unsupported offer version");
     return {
+        offerVersion: t.offerVersion ?? 2,
         side: t.side,
         maker: hex.decode(t.maker),
         makerScript: hex.decode(t.makerScript),
@@ -288,6 +297,7 @@ export function offerTermsFromJson(t: OfferTermsJson): OfferTerms {
 
 export function offerTermsToJson(t: OfferTerms): OfferTermsJson {
     return {
+        offerVersion: t.offerVersion ?? 3,
         side: t.side,
         maker: hex.encode(t.maker),
         makerScript: hex.encode(t.makerScript),

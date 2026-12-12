@@ -23,12 +23,12 @@ import {
     type MarketAssets,
     type VaultTerms,
 } from "../../src/core/market.js";
-import { arkProvider, emulatorProvider, indexerProvider, spendableAt, waitFor, type newWallet } from "./env.js";
+import { arkProvider, indexerProvider, spendableAt, waitFor, type newWallet } from "./env.js";
 
 export type TestWallet = Awaited<ReturnType<typeof newWallet>>;
 
 export function network(ark: { checkpoint: Network["checkpoint"] }): Network {
-    return { ark: arkProvider, emulator: emulatorProvider, indexer: indexerProvider, checkpoint: ark.checkpoint };
+    return { ark: arkProvider, indexer: indexerProvider, checkpoint: ark.checkpoint };
 }
 
 export async function scriptOf(w: TestWallet): Promise<Uint8Array> {

@@ -1,7 +1,7 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-const api = process.env.APM_API_URL ?? "http://localhost:37400";
+const api = process.env.APM_API_URL ?? "http://127.0.0.1:41900";
 
 export default defineConfig({
     plugins: [react()],

@@ -62,7 +62,7 @@ export function createApi(d: ApiDeps): Hono {
     app.get("/api/health/live", (c) => c.json({ ok: true }));
     app.get("/api/health/ready", async (c) => {
         const components = await d.health();
-        const ok = components.db?.ok && components.arkd?.ok;
+        const ok = components.db?.ok && components.arkd?.ok && components.executor?.ok !== false;
         return c.json({ ok: !!ok, components }, ok ? 200 : 503);
     });
 
@@ -72,7 +72,7 @@ export function createApi(d: ApiDeps): Hono {
             deploymentId: d.cfg.APM_DEPLOYMENT_ID,
             // Browsers may need different hostnames than the server uses on the container network.
             arkServerUrl: d.cfg.PUBLIC_ARK_SERVER_URL ?? d.cfg.ARK_SERVER_URL,
-            emulatorUrl: d.cfg.PUBLIC_EMULATOR_URL ?? d.cfg.EMULATOR_URL,
+            emulatorUrl: d.cfg.EMULATOR_URL && (d.cfg.PUBLIC_EMULATOR_URL ?? d.cfg.EMULATOR_URL),
             esploraUrl: d.cfg.PUBLIC_ESPLORA_URL ?? d.cfg.ESPLORA_URL,
             arkSignerPubkey: d.net.info.signerPubkey,
             emulatorPubkey: d.net.emulatorPubkey,
@@ -80,6 +80,8 @@ export function createApi(d: ApiDeps): Hono {
             unitSats: String(d.cfg.MARKET_UNIT_SATS),
             exitDelaySeconds: d.net.exitDelaySeconds.toString(),
             devFaucet: d.cfg.DEV_ENDPOINTS && !!d.faucet,
+            autoClaim: d.cfg.WORKERS === "all" && !!d.keeper,
+            demoOracleKey: d.cfg.APM_NETWORK === "regtest" && d.cfg.DEV_ENDPOINTS && d.cfg.WORKERS === "all" ? d.devOracleKey : undefined,
             testNetwork: true,
             admin: !!d.adminRoutes,
             maxCloseHorizonSeconds: String(d.cfg.IMPORT_MAX_HORIZON_SECONDS),

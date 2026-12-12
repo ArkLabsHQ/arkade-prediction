@@ -19,6 +19,7 @@ export function definitionHash(d: MarketDefinition): string {
 }
 
 export interface BindingInput {
+    vaultVersion?: 1 | 2 | 3;
     network: string;
     arkSigner: Uint8Array;
     emulatorSigner: Uint8Array;
@@ -36,7 +37,7 @@ export function marketBinding(b: BindingInput): MarketBinding {
     return {
         schema: 1,
         deployment: { network: b.network, arkSigner: hex.encode(b.arkSigner), emulatorSigner: hex.encode(b.emulatorSigner) },
-        template: templateFor(b.oracleKeys),
+        template: templateFor(b.oracleKeys, b.vaultVersion),
         marketId: b.marketId,
         definitionHash: definitionHash(b.definition),
         collateral: { kind: "BTC", unitSats: b.unitSats },

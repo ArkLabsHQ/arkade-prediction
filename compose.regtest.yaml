@@ -1,15 +1,34 @@
-# Local verification against the isolated arkade-regtest stack (project apm-regtest):
-#   docker compose -f compose.yaml -f compose.regtest.yaml --env-file .env.regtest up -d --build
+name: arkade-prediction-regtest
+
 services:
   app:
     networks: [default, regtest]
+    depends_on:
+      executor:
+        condition: service_started
     ports:
-      - "${APM_HTTP_PORT:-37400}:37400"
-      - "127.0.0.1:${APM_ADMIN_PORT:-37499}:37401"
+      - "127.0.0.1:${APM_HTTP_PORT:-41900}:37400"
+      - "127.0.0.1:${APM_ADMIN_PORT:-41901}:37401"
   oracle:
     networks: [default, regtest]
+  executor:
+    image: ghcr.io/arkade-os/executor:v0.0.8@sha256:fe52f353d33eb4727a47b259595283deb8953ccc2a0871067c970d2ee6585c13
+    restart: unless-stopped
+    networks: [regtest]
+    ports:
+      - "127.0.0.1:${APM_EXECUTOR_PORT:-41782}:7080"
+      - "127.0.0.1:${APM_EXECUTOR_ADMIN_PORT:-41783}:7081"
+    environment:
+      EXECUTOR_ARK_URL: arkd:7070
+      EXECUTOR_ELECTRUM_URL: tcp://fulcrum:50001
+      EXECUTOR_DATABASE_URL: postgres://postgres@postgres:5432/postgres?sslmode=disable
+      EXECUTOR_BATCH_COSIGNER_KEY: ${REGTEST_EXECUTOR_COSIGNER_KEY:?generate .env.regtest}
+      EXECUTOR_SEALING_KEY: ${REGTEST_EXECUTOR_SEALING_KEY:?generate .env.regtest}
+      EXECUTOR_ADMIN_AUTH: disabled
+      EXECUTOR_MIN_DELEGATION_EXPIRY: "0"
+      EXECUTOR_RESERVE: ${APM_EXECUTOR_RESERVE:-2h}
 
 networks:
   regtest:
     external: true
-    name: apm-regtest_default
+    name: apm-autonomy-regtest_default

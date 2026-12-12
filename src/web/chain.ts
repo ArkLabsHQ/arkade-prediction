@@ -8,6 +8,7 @@ import {
     walletParty, type Ctx, type Party,
 } from "../core/actions.js";
 import type { Coin } from "../core/arkadeTx.js";
+import { identifyFundedVault } from "../core/audit.js";
 import { attestationMessage, evidenceDigest, signAttestation } from "../core/attestation.js";
 import { claimBoxContract } from "../core/claimBox.js";
 import { bindingOf, type MarketDefinition } from "../core/definition.js";
@@ -19,6 +20,7 @@ import {
     type ConfigJson, type CreateMarketRequest, type MarketJson, type OfferJson, type Outcome, type PostOfferRequest, type RegisterBoxRequest,
 } from "../shared/api.js";
 import { api, enc } from "./api.js";
+import { hasIndexedOutput, reconcileFill } from "./confirmation.js";
 import { planFill, type Plan } from "./fills.js";
 import { errMsg } from "./format.js";
 import type { Keystore } from "./keystore.js";
@@ -42,27 +44,19 @@ export interface Chain {
     ctx: Ctx;
     arkProvider: RestArkProvider;
     indexer: RestIndexerProvider;
-    emulatorWarning: string | null;
 }
 
 export async function connectChain(config: ConfigJson): Promise<Chain> {
     const network = networks[config.network as keyof typeof networks];
     if (!network) throw new Error(`Unsupported network "${config.network}"`);
     const arkProvider = new RestArkProvider(config.arkServerUrl);
-    const emulator = new RestEmulatorProvider(config.emulatorUrl);
+    const emulator = config.emulatorUrl ? new RestEmulatorProvider(config.emulatorUrl) : undefined;
     const indexer = new RestIndexerProvider(config.arkServerUrl);
     const ark = await arkade.Arkade.connect({ arkade: arkProvider, emulator, indexer, network, emulatorPubkey: config.emulatorPubkey });
-    let emulatorWarning: string | null = null;
-    try {
-        const { signerPubkey } = await emulator.getInfo();
-        // Compare x-only parts: either side may be served in 33-byte compressed form.
-        if (signerPubkey.toLowerCase().slice(-64) !== config.emulatorPubkey.toLowerCase().slice(-64)) {
-            emulatorWarning = `The emulator at ${config.emulatorUrl} reports signer ${signerPubkey}, but this deployment pins ${config.emulatorPubkey}. Covenant trades will be refused or co-signed by an unexpected party.`;
-        }
-    } catch (e) {
-        emulatorWarning = `Could not read the emulator's signer key (${errMsg(e)}). Covenant trades may fail.`;
-    }
-    return { ark, arkProvider, indexer, emulatorWarning, ctx: { ark, net: { ark: arkProvider, emulator, indexer, checkpoint: ark.checkpoint }, indexer } };
+    if (hex.encode(ark.operatorKey) !== config.arkSignerPubkey.slice(-64).toLowerCase()) throw new Error("Arkade signer does not match the deployment");
+    if (emulator && (await emulator.getInfo()).signerPubkey.slice(-64) !== config.emulatorPubkey.slice(-64)) throw new Error("Legacy signer key mismatch");
+    if (!emulator && config.emulatorPubkey !== config.arkSignerPubkey) throw new Error("Unexpected contract signer");
+    return { ark, arkProvider, indexer, ctx: { ark, net: { ark: arkProvider, emulator, indexer, checkpoint: ark.checkpoint }, indexer } };
 }
 
 // --- wallet session ---------------------------------------------------------------------------
@@ -145,13 +139,13 @@ export async function logged<T extends { txid: string }>(
 
 async function landed(ctx: Ctx, txid: string): Promise<boolean> {
     try {
-        return (await ctx.indexer.getVirtualTxs([txid])).txs.length > 0;
+        return await hasIndexedOutput(ctx.indexer, txid);
     } catch {
         return false;
     }
 }
 
-/** Moves accepted/uncertain entries to confirmed once the indexer serves their tx. */
+/** Moves accepted/uncertain entries to confirmed once the indexer serves their first output. */
 export async function confirmPending(chain: Chain, script: string): Promise<void> {
     for (const e of readLog(script)) {
         if (!e.txid || !["submitting", "accepted", "uncertain"].includes(e.status)) continue;
@@ -163,7 +157,7 @@ export async function confirmPending(chain: Chain, script: string): Promise<void
 
 const offerCoins = (ctx: Ctx, o: OfferJson) => spendableCoins(ctx, offerContract(ctx.ark, offerTermsFromJson(o.terms)).pkScript);
 const sameCoin = (c: Coin, o: OfferJson) => !!o.coin && c.txid === o.coin.txid && c.vout === o.coin.vout;
-const pickCoin = (coins: Coin[], o: OfferJson) => coins.find((c) => sameCoin(c, o)) ?? coins[0];
+const pickCoin = (coins: Coin[], o: OfferJson) => coins.find((c) => sameCoin(c, o)) ?? (coins.length === 1 ? coins[0] : undefined);
 
 function withCoin(o: OfferJson, c: Coin | undefined): OfferJson {
     if (!c) return { ...o, coin: null, remaining: "0" };
@@ -220,11 +214,12 @@ export async function fillWithRetry(ctx: Ctx, party: Party, book: OfferJson[], r
         const ours = sent.txid;
         if (!ours) throw err;
         await sleep(1000);
-        const fresh = await Promise.all(plan.legs.map((l) => offerCoins(ctx, l.offer)));
-        // An error after submission does not prove rejection: never buy twice.
-        if (fresh.some((cs) => cs.some((c) => c.txid === ours)) || (await landed(ctx, ours))) {
+        const result = await reconcileFill(ctx.indexer, ours, plan.legs.map(l => l.offer.coin!)).catch(() => "uncertain");
+        if (result === "confirmed") {
             return { txid: ours, qty: plan.qty, notional: plan.notional, touched: plan.legs.map((l) => l.offer.id), retried: false };
         }
+        if (result !== "conflict") throw err;
+        const fresh = await Promise.all(plan.legs.map((l) => offerCoins(ctx, l.offer)));
         const spent = plan.legs.filter((l, i) => !fresh[i]!.some((c) => sameCoin(c, l.offer)));
         if (spent.length === 0) throw err;
         const refreshed = book.map((o) => {
@@ -307,11 +302,12 @@ export async function postOrder(chain: Chain, s: Session, config: ConfigJson, m:
 
 // --- market creation --------------------------------------------------------------------------
 
-export const VAULT_BASE_SATS = 1000n;
+export const VAULT_BASE_SATS = CARRIER_SATS;
 export const MAX_SETS = 1000n;
 
 /** Everything needed to resume a half-finished creation after a reload or failure. */
 export interface CreateDraft {
+    vaultVersion?: 1 | 2 | 3;
     marketId: string;
     network: string;
     definition: Omit<MarketDefinition, "outcomes" | "source"> & { outcomes: [string, string] };
@@ -329,15 +325,15 @@ export const saveDraft = (script: string, d: CreateDraft) => localStorage.setIte
 export const clearDraft = (script: string) => localStorage.removeItem(draftKey(script));
 
 export function draftTerms(chain: Chain, d: CreateDraft, assets: MarketAssets): VaultTerms {
-    if (!chain.ark.emulatorKey) throw new Error("The Arkade client has no emulator key");
+    const vaultVersion = d.vaultVersion ?? 3;
     const unitSats = BigInt(d.unitSats);
     const oracleKeys = oracleSlots([hex.decode(d.oracleKey)], 1);
     const binding = bindingOf({
-        network: d.network, arkSigner: chain.ark.serverKey, emulatorSigner: chain.ark.emulatorKey, marketId: d.marketId,
+        vaultVersion, network: d.network, arkSigner: chain.ark.serverKey, emulatorSigner: chain.ark.emulatorKey, marketId: d.marketId,
         definition: { ...d.definition, source: null }, unitSats, assets, oracleKeys: oracleKeys.map((k) => hex.encode(k)), oracleThreshold: 1, oracleEpoch: 1,
     });
     return {
-        assets, unitSats, capSats: VAULT_BASE_SATS + MAX_SETS * unitSats, oracleKeys, oracleThreshold: 1, binding,
+        vaultVersion, assets, unitSats, capSats: (vaultVersion === 3 ? VAULT_BASE_SATS : 1000n) + MAX_SETS * unitSats, oracleKeys, oracleThreshold: 1, binding,
         closeAt: BigInt(d.definition.closeAtUnix), timeoutAt: BigInt(d.definition.timeoutAtUnix), exitDelaySeconds: BigInt(d.exitDelaySeconds),
     };
 }
@@ -353,7 +349,10 @@ export async function runCreate(chain: Chain, s: Session, draft: CreateDraft, st
         saveDraft(s.script, d);
     }
     const assets = d.assets!;
-    const terms = draftTerms(chain, d, assets);
+    const terms = d.vaultTxid && d.vaultVersion === undefined
+        ? await identifyFundedVault(chain, d.genesisTxid!, d.vaultTxid, ([1, 2] as const).map(vaultVersion =>
+            ({ ...draftTerms(chain, { ...d, vaultVersion }, assets), vaultVersion })))
+        : draftTerms(chain, d, assets);
     if (!d.vaultTxid && terms.timeoutAt === 0n) {
         throw new Error("This unfinished market has no timeout, which listing now requires. Discard it and create it again; its vault was not funded.");
     }
@@ -363,7 +362,7 @@ export async function runCreate(chain: Chain, s: Session, draft: CreateDraft, st
         step("Funding the market vault");
         const v = await logged(chain, s, { kind: "vault", label: `Open vault: ${name}`, marketId: d.marketId, sats: String(VAULT_BASE_SATS + terms.unitSats) },
             (ctx) => openVault(ctx, s.party, terms, 1n, VAULT_BASE_SATS));
-        d = { ...d, vaultTxid: v.txid };
+        d = { ...d, vaultVersion: 3, vaultTxid: v.txid };
         saveDraft(s.script, d);
     }
     step("Registering the market with the server");

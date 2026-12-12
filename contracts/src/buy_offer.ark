@@ -1,4 +1,4 @@
-pragma arkade ^0.1.0;
+pragma arkade ^0.2.0;
 
 // Standing offer to buy `asset` at `price` sats per unit from a funded budget. The continuation at the
 // offer's own input index keeps the unspent budget (never below `reserve`) and accumulates bought units.
@@ -19,8 +19,8 @@ contract BuyOffer(
     int spend = qty * price;
     int left = tx.input.current.value - spend - reserve;
     int held = 0;
-    if (tx.inputs[i].assets.has(assetTxid, assetGidx)) {
-      held = tx.inputs[i].assets.lookup(assetTxid, assetGidx);
+    if (tx.inputs[i].assets.has({ txid: assetTxid, gidx: assetGidx })) {
+      held = tx.inputs[i].assets.lookup({ txid: assetTxid, gidx: assetGidx });
     }
     require(qty > 0 && left >= 0, "qty");
     require(expiresAt == 0 || !checkTime(expiresAt), "expired");
@@ -28,10 +28,10 @@ contract BuyOffer(
     require(qty >= minFill || left < minFill * price || left < 330, "below min fill");
     require(tx.outputs[i].witnessVersion == 1, "output version");
     require(tx.outputs[i].value >= tx.input.current.value - spend, "overspend");
-    require(tx.outputs[i].assets.length == 1 && tx.outputs[i].assets.lookup(assetTxid, assetGidx) == held + qty, "delivery");
+    require(tx.outputs[i].assets.length == 1 && tx.outputs[i].assets.lookup({ txid: assetTxid, gidx: assetGidx }) == held + qty, "delivery");
     require(
-      ((left < minFill * price || left < 330) && tx.outputs[i].scriptPubKey == makerProgram) ||
-        (left >= minFill * price && left >= 330 && tx.outputs[i].scriptPubKey == tx.input.current.scriptPubKey),
+      ((left < minFill * price || left < 330) && tx.outputs[i].script.program == makerProgram) ||
+        (left >= minFill * price && left >= 330 && tx.outputs[i].script.program == tx.input.current.script.program),
       "continuation"
     );
   }
@@ -40,18 +40,17 @@ contract BuyOffer(
   function settle() {
     int i = this.activeInputIndex;
     require(expiresAt > 0 && checkTime(expiresAt), "still live");
-    require(tx.outputs[i].scriptPubKey == makerProgram, "maker");
+    require(tx.outputs[i].script.program == makerProgram, "maker");
     require(tx.outputs[i].witnessVersion == 1, "maker version");
-    require(this.tunnel(i, {scriptPubKey: false, value: true, assets: true}), "settle");
+    require(this.tunnel(i, { script: false, value: true, assets: true }), "settle");
   }
 
   function renew() {
-    require(tx.version == 2, "intent only");
-    require(this.tunnel(this.activeInputIndex - 1), "tunnel");
+    requireRenewal();
   }
 
   function cancel(signature makerSig, signature serverSig) tapscript {
-    require(checkMultisig([maker, server], [makerSig, serverSig]));
+    require(checkMultisig([maker, operator], [makerSig, serverSig]));
   }
 
   function unilateral(signature makerSig) tapscript {

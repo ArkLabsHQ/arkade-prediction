@@ -6,6 +6,7 @@ export interface AppState {
     config: ConfigJson;
     chain: Chain | null;
     chainError: string | null;
+    openingWallet: boolean;
     reconnect(): void;
     session: Session | null;
     setSession(s: Session | null): void;

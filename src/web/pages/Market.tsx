@@ -1,11 +1,16 @@
-import type { CertificateJson, MarketJson, OfferJson, OraclePolicy, SourceJson, TradeJson } from "../../shared/api.js";
+import { useRef } from "react";
+import type { CertificateJson, MarketJson, OfferJson, OraclePolicy, Outcome, SourceJson, TradeJson } from "../../shared/api.js";
 import { api, enc, useLive } from "../api.js";
 import { useApp } from "../ctx.js";
+import { loadRound, PRICE, ticketKey } from "../demoRound.js";
+import { Racer } from "../SprintTrack.js";
 import { fillable } from "../fills.js";
-import { chanceOf, fromUnix, isReplay, n, pct, providerName, refPct, safeHref, sats, sectionFor, unavailableReason, when } from "../format.js";
-import { ErrorBox, Link, Loading, Panel, PixBar, StatusBadge, Time, Txid, outcomeName, useAsync, useNow } from "../ui.js";
+import { MarketPayout, MarketTimeline } from "../MarketTimeline.js";
+import { canTradeMarket } from "../marketStatus.js";
+import { fromUnix, isReplay, n, pct, providerName, refPct, safeHref, sats, sectionFor, unavailableReason, when } from "../format.js";
+import { ErrorBox, Link, Loading, Panel, Time, Txid, navigate, outcomeName, useAsync, useNow, useSearch } from "../ui.js";
 import { ProofPanel, isProofTracked } from "./Proofs.js";
-import { TradePanels } from "./Trade.js";
+import { TradePanels, type TradeChoice } from "./Trade.js";
 
 const POLICY: Record<OraclePolicy, string> = {
     "platform-attestor": "Platform attestor: signs only after verifying the source's final on-chain resolution",
@@ -16,6 +21,22 @@ const POLICY: Record<OraclePolicy, string> = {
 
 export function MarketPage({ id }: { id: string }) {
     const { config, session } = useApp();
+    const tradePanel = useRef<HTMLElement>(null);
+    const search = useSearch();
+    const params = new URLSearchParams(search);
+    const choice: TradeChoice = { outcome: params.get("o") === "no" ? "no" : "yes", side: params.get("trade") === "sell" ? "sell" : "buy" };
+    const focusTicket = () => {
+        tradePanel.current?.focus({ preventScroll: true });
+        tradePanel.current?.scrollIntoView({ block: "start" });
+    };
+    const choose = (next: TradeChoice, focus = false) => {
+        const updated = new URLSearchParams(search);
+        updated.set("o", next.outcome);
+        if (next.side === "sell") updated.set("trade", "sell");
+        else updated.delete("trade");
+        navigate(`/markets/${enc(id)}?${updated}`, false);
+        if (focus) focusTicket();
+    };
     const market = useAsync(() => api<MarketJson>(`/api/markets/${enc(id)}`), [id]);
     const offers = useAsync(() => api<{ offers: OfferJson[] }>(`/api/markets/${enc(id)}/offers?status=open`).then((r) => r.offers), [id]);
     const trades = useAsync(() => api<{ trades: TradeJson[] }>(`/api/markets/${enc(id)}/trades?limit=50`).then((r) => r.trades), [id]);
@@ -27,70 +48,73 @@ export function MarketPage({ id }: { id: string }) {
     useLive((c) => {
         if (c === "all" || c.has(id)) reload();
     });
-    const now = useNow(15_000);
+    const now = useNow(1_000);
     if (!market.data) return market.error ? <ErrorBox error={market.error} onRetry={market.reload} /> : <Loading what="market" />;
     const m = market.data;
     const unit = m.terms?.unitSats ?? config.unitSats;
-    const awaiting = Date.parse(m.closeAt) <= now && m.vault.phase !== "resolved";
+    const trading = !market.error && canTradeMarket(m, now);
     const reason = unavailableReason(m);
+    const section = sectionFor(m);
+    const crumb = m.source?.event?.title ?? m.category;
+    const saved = config.network === "regtest" && config.demoOracleKey && !config.admin ? loadRound(ticketKey(config)) : null;
+    const ticket = saved?.id === m.id && saved.vaultTxid === m.vaultTxid ? saved : null;
     return (
-        <div className="stack">
+        <div className="stack market-detail">
             <header className="mhead">
                 <div className="crumbs">
-                    <Link to="/">Markets</Link> / <Link to={`/?s=${sectionFor(m)}`}>{sectionFor(m)}</Link>
-                    {(m.source?.event?.title ?? m.category) && <> / {m.source?.event?.title ?? m.category}</>}
+                    <Link to="/markets">Markets</Link> / <Link to={`/markets?s=${encodeURIComponent(section)}`}>{section}</Link>
+                    {crumb && crumb.toLowerCase() !== section.toLowerCase() && <> / {crumb}</>}
                 </div>
                 <div className="title-row">
                     {safeHref(m.source?.image)?.startsWith("https://") && <img className="thumb big" src={m.source!.image!} alt="" referrerPolicy="no-referrer" />}
                     <h1>{m.question}</h1>
                 </div>
                 <div className="meta-row">
-                    <StatusBadge m={m} />
                     <span className={`src p-${m.source?.provider ?? "custom"}`}>{providerName(m) ? `${providerName(m)} mirror` : "Custom market"}</span>
-                    <span>Closes <Time t={m.closeAt} now={now} /> · {when(m.closeAt)}</span>
-                    <span>Each winning share pays {n(unit)} sats</span>
                     {m.oracle.policy === "dev-oracle" && <span className="badge dev">dev oracle</span>}
                     {isReplay(m) && <span className="badge dev">historical replay</span>}
+                    {trading && <button className="btn small market-jump" type="button" onClick={focusTicket}>Open trade ticket</button>}
                 </div>
                 {reason && <p className="notice danger">{reason}</p>}
-                {m.status === "halted" && (
-                    <p className="notice warn" role="status">
-                        {m.resolution.status === "certified"
-                            ? `The oracle certified the outcome before the close${m.resolution.detail ? `: ${m.resolution.detail}` : ""}`
-                            : m.resolution.detail || "The source market resolved early"}
-                        . Betting is paused; winnings can be collected after the close.
-                    </p>
+                {!!market.error && (
+                    <div className="notice warn" role="status">
+                        Showing the last known market status. Trading is unavailable while updates are down.{" "}
+                        <button type="button" className="btn small" onClick={market.reload}>Retry</button>
+                    </div>
                 )}
                 {isReplay(m) && <p className="notice">Historical replay: this mirrors a Polymarket market that has already resolved, to exercise settlement on a test network. Its outcome is public.</p>}
-                {awaiting && (
-                    <p className="notice warn">
-                        Closed, waiting for the result: {m.resolution.status}{m.resolution.detail ? `. ${m.resolution.detail}` : ""}.
-                        {m.terms && m.terms.timeoutAtUnix !== "0" && ` If nobody resolves it by ${when(fromUnix(m.terms.timeoutAtUnix))}, every share pays half.`}
-                    </p>
-                )}
                 {m.oracle.policy === "dev-oracle" && <p className="notice">This market is resolved by a development oracle the operator controls. It exists for testing only.</p>}
             </header>
             <div className="mcols">
                 <div className="stack mtop">
-                    <Quotes m={m} unit={unit} />
+                    <MarketTimeline market={m} now={now} demoTicket={!!ticket} />
+                    {m.vault.phase === "resolved" ? <MarketPayout market={m} /> : m.terms && <Quotes m={m} unit={unit} trading={trading && !offers.error} choice={choice} onChoice={(next) => choose(next, true)} />}
                 </div>
                 <div className="stack mrest">
-                    <Panel title="All prices">
-                        {offers.data ? <Books m={m} offers={offers.data} unit={unit} mine={session?.script} now={now} />
-                            : offers.error ? <ErrorBox error={offers.error} onRetry={offers.reload} /> : <Loading what="prices" />}
-                    </Panel>
-                    <Panel title="Recent trades">
-                        {trades.data ? <Trades m={m} trades={trades.data} unit={unit} now={now} />
-                            : trades.error ? <ErrorBox error={trades.error} onRetry={trades.reload} /> : <Loading what="trades" />}
-                    </Panel>
+                    {trading && (
+                        <details className="market-data">
+                            <summary>Order book</summary>
+                            <div>
+                                {!!offers.error ? <ErrorBox error={offers.error} onRetry={offers.reload} />
+                                    : offers.data ? <Books m={m} offers={offers.data} unit={unit} mine={session?.script} now={now} />
+                                    : <Loading what="prices" />}
+                            </div>
+                        </details>
+                    )}
+                    <details className="market-data">
+                        <summary>Recent trades {trades.data?.length ? <span>{n(trades.data.length)}</span> : null}</summary>
+                        <div>
+                            {!!trades.error ? <ErrorBox error={trades.error} onRetry={trades.reload} />
+                                : trades.data ? <Trades m={m} trades={trades.data} unit={unit} now={now} />
+                                : <Loading what="trades" />}
+                        </div>
+                    </details>
                     {isProofTracked(m) && <ProofPanel m={m} />}
-                    <Panel title="Rules">
-                        <p className="prose strong">{m.question}</p>
+                    <Panel title="Market rules" className="trade-surface">
                         <p className="prose">{m.rules || "No rules text was provided."}</p>
-                        <p className="muted small">Outcomes: “{m.outcomes[0]}” and “{m.outcomes[1]}”. Market text is shown exactly as submitted.</p>
                     </Panel>
-                    <details>
-                        <summary>How this market settles (technical details)</summary>
+                    <details className="market-data">
+                        <summary>Settlement and verification</summary>
                         <div className="stack">
                             <Oracle m={m} />
                             <Vault m={m} />
@@ -98,39 +122,80 @@ export function MarketPage({ id }: { id: string }) {
                         </div>
                     </details>
                 </div>
-                <aside className="stack mside" aria-label="Trading">
-                    <TradePanels m={m} offers={offers.data} onChanged={reload} />
+                <aside ref={tradePanel} tabIndex={-1} className="stack mside" aria-label="Trading">
+                    {ticket && <Panel title="Your demo ticket" className="trade-surface">
+                        <div className="stack">
+                            <svg viewBox="0 0 170 57" width="124" aria-hidden="true"><Racer team={ticket.pick}/></svg>
+                            <strong>{outcomeName(m, ticket.pick)} · 1 share for {sats(PRICE)}</strong>
+                            <div className="muted small">Trade <Txid txid={ticket.tradeTxid!} /></div>
+                            <p>This share belongs to your temporary demo wallet. Its payout is automatic.</p>
+                            <Link to="/demo" className="btn wide">{m.vault.phase === "resolved" ? "View my receipt" : "Return to race"}</Link>
+                        </div>
+                    </Panel>}
+                    {(!ticket || session) && <TradePanels m={m} offers={offers.data} offersError={offers.error} retryOffers={offers.reload}
+                        trading={trading} now={now} choice={choice} onChoice={choose} onChanged={reload} />}
                 </aside>
             </div>
         </div>
     );
 }
 
-function Quotes({ m, unit }: { m: MarketJson; unit: string }) {
-    const chance = chanceOf(m);
-    const share = (o: 0 | 1) => (chance ? Math.round((o === 0 ? chance.p : 1 - chance.p) * 100) : null);
+function Quotes({ m, unit, trading, choice, onChoice }: {
+    m: MarketJson;
+    unit: string;
+    trading: boolean;
+    choice: TradeChoice;
+    onChoice(choice: TradeChoice): void;
+}) {
+    const winningSats = BigInt(unit);
+    const hasPrices = Object.values(m.book).some(({ ask, bid }) => ask !== null || bid !== null);
+    const action = (outcome: Outcome, side: TradeChoice["side"], price: string) => {
+        const verb = side === "buy" ? "Bet" : "Cash out";
+        const selected = choice.outcome === outcome && choice.side === side;
+        return (
+            <button type="button" className="market-quote-button" data-current={selected}
+                aria-label={`${verb === "Bet" ? "Bet on" : verb} ${m.outcomes[outcome === "yes" ? 0 : 1]} at ${sats(price)} per share`}
+                onClick={() => onChoice({ outcome, side })}>
+                <span>{verb}</span><strong>{sats(price)}</strong>
+            </button>
+        );
+    };
     return (
-        <section className="scoreboard" aria-label="Prices">
-            <div className="quotes">
-                {(["yes", "no"] as const).map((o, i) => {
-                    const q = m.book[o];
-                    const s = share(i as 0 | 1);
+        <section className="market-quotes" aria-label={trading ? "Live prices" : "Market prices"}>
+            <header><h2>{trading ? "Live prices" : "Market prices"}</h2><span>Per share</span></header>
+            <div className="market-quote-grid">
+                {(["yes", "no"] as const).map((outcome, i) => {
+                    const { ask, bid } = m.book[outcome];
+                    const prices = [bid, ask].filter((value): value is string => value !== null);
+                    const scaled = prices.length && winningSats > 0n
+                        ? Number(prices.reduce((sum, value) => sum + BigInt(value), 0n) * 1000n / (BigInt(prices.length) * winningSats)) / 10
+                        : null;
+                    const reference = m.source?.referencePrices?.find((r) => r.outcome === m.outcomes[i]);
+                    const sourcePercent = reference ? Number(reference.price) * 100 : NaN;
+                    const showReference = scaled === null && Number.isFinite(sourcePercent) && sourcePercent >= 0 && sourcePercent <= 100;
+                    const implied = scaled ?? (showReference ? sourcePercent : null);
+                    const otherAsk = m.book[outcome === "yes" ? "no" : "yes"].ask;
                     return (
-                        <div key={o} className={`quote-card ${i === 0 ? "a" : "b"}`}>
-                            <div className="olabel">{m.outcomes[i]}</div>
-                            <div className="big">{s === null ? "—" : `${s}%`}</div>
-                            <div className="qline"><span className="muted">Cash out</span> <span className="bid num">{q.bid ? n(q.bid) : "—"}</span> <span className="muted">Bet</span> <span className="ask num">{q.ask ? n(q.ask) : "—"}</span></div>
-                            {!q.ask && m.book[o === "yes" ? "no" : "yes"].ask ? <div className="muted small">Sold out: set your own price</div>
-                                : !q.bid && !q.ask && <div className="muted small">No prices yet</div>}
+                        <div key={outcome} className={`market-quote-card trade-${outcome}`}>
+                            <div className="market-quote-name">
+                                <strong>{m.outcomes[i]}</strong>
+                                <span>{implied === null ? "—" : `${n(Math.round(implied))}%`}</span>
+                            </div>
+                            {implied !== null && <div className="market-quote-meter" aria-hidden="true">
+                                <span style={{ width: `${Math.min(implied, 100)}%` }} />
+                            </div>}
+                            {showReference && <small>{providerName(m) ?? "Source"} odds</small>}
+                            <div className="market-quote-services">
+                                {trading && ask ? action(outcome, "buy", ask) : <div><span>Bet</span><strong>{ask ? sats(ask) : "—"}</strong></div>}
+                                {trading && bid ? action(outcome, "sell", bid) : <div><span>Cash out</span><strong>{bid ? sats(bid) : "—"}</strong></div>}
+                            </div>
+                            {trading && !ask && <small>{otherAsk ? "Sold out for now" : "No shares listed"}</small>}
                         </div>
                     );
                 })}
             </div>
-            <PixBar p={chance?.p ?? null} />
-            <p className="muted small">
-                {chance?.from === "resolved" ? "Resolved." : chance?.from === "reference" ? `${providerName(m) ?? "The source"}'s odds, for reference only. You can bet here once someone posts a price.`
-                    : chance ? `Chance of ${m.outcomes[0]}, halfway between its bet and cash-out prices. Prices are in sats; a winning share pays ${n(unit)}.` : "No prices yet."}
-            </p>
+            <p>{!trading ? "Reference only. Trading is unavailable right now."
+                : `${hasPrices ? "Prices imply odds for each outcome." : "No prices listed."} A winning share pays ${sats(unit)}.`}</p>
         </section>
     );
 }

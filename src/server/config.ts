@@ -42,6 +42,9 @@ const schema = z.object({
     ADMIN_PORT: int(37401),
     ARK_SERVER_URL: z.url().optional(),
     EMULATOR_URL: z.url().optional(),
+    REDSTONE_GATEWAY_URL: noCredentials.optional(),
+    EXECUTOR_URL: noCredentials.optional(),
+    EXECUTOR_ADMIN_URL: noCredentials.optional(),
     ESPLORA_URL: z.url().optional(),
     EXPLORER_URL: z.url().optional(),
     PUBLIC_ARK_SERVER_URL: z.url().optional(),
@@ -104,7 +107,7 @@ const schema = z.object({
     RESOLUTION_INTERVAL_SECONDS: int(120),
     IMPORT_TIMEOUT_DAYS: int(60),
     MARKET_UNIT_SATS: int(1000),
-    MARKET_BASE_SATS: int(1000),
+    MARKET_BASE_SATS: int(330),
     MARKET_CAP_SETS: int(1000),
     KEEPER_INTERVAL_SECONDS: int(15),
     RENEW_THRESHOLD_SECONDS: int(3600),
@@ -126,12 +129,13 @@ const schema = z.object({
 export type Config = Omit<z.infer<typeof schema>, "APM_DEPLOYMENT_ID" | "ARK_SERVER_URL" | "EMULATOR_URL" | "ESPLORA_URL"> & {
     APM_DEPLOYMENT_ID: string;
     ARK_SERVER_URL: string;
-    EMULATOR_URL: string;
+    EMULATOR_URL?: string;
     ESPLORA_URL: string;
     OPERATOR_MNEMONIC: string | undefined;
     LP_MNEMONIC: string | undefined;
     DEV_ORACLE_SECRET: string | undefined;
     ORACLE_SECRET_KEY: string | undefined;
+    REDSTONE_API_KEY?: string;
     DB_PATH: string;
 };
 
@@ -143,9 +147,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         throw new Error(`invalid configuration: ${issues}`);
     }
     const c = parsed.data;
+    if (c.EXECUTOR_URL && !c.RENEW_THRESHOLD_SECONDS) throw new Error("executor needs a positive renewal window");
+    if (!!c.EXECUTOR_URL !== !!c.EXECUTOR_ADMIN_URL) throw new Error("set both EXECUTOR_URL and EXECUTOR_ADMIN_URL");
     if (c.APM_NETWORK !== "regtest") {
         if (c.DEV_ENDPOINTS) throw new Error("DEV_ENDPOINTS is only allowed on regtest");
     }
+    if (c.MARKET_BASE_SATS < 330) throw new Error("MARKET_BASE_SATS must cover the 330-sat carrier");
     if (c.MARKET_UNIT_SATS % 2 !== 0) throw new Error("MARKET_UNIT_SATS must be even");
     if (c.MARKET_UNIT_SATS < 330) throw new Error("MARKET_UNIT_SATS must be at least 330 so one set is a valid bet");
     // ORACLE_SECRET_KEY on the app runs a local attestor beside it (see embeddedAttestor.ts): one container.
@@ -170,10 +177,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         ...c,
         APM_DEPLOYMENT_ID: c.APM_DEPLOYMENT_ID ?? `apm-${c.APM_NETWORK}`,
         ARK_SERVER_URL: endpoint("ARK_SERVER_URL", c.ARK_SERVER_URL ?? defaults.arkServer),
-        EMULATOR_URL: endpoint("EMULATOR_URL", c.EMULATOR_URL ?? defaults.emulator),
+        EMULATOR_URL: c.EMULATOR_URL,
         ESPLORA_URL: endpoint("ESPLORA_URL", c.ESPLORA_URL ?? defaults.esplora),
         ORACLE_URLS: [...new Set([...c.ORACLE_URLS, ...(c.ORACLE_URL ? [c.ORACLE_URL] : []), ...(attestorSecret ? [EMBEDDED_ATTESTOR_URL] : [])])],
         ORACLE_PUBKEYS: oraclePubkeys,
+        REDSTONE_API_KEY: secret(env, "REDSTONE_API_KEY"),
         ORACLE_SECRET_KEY: attestorSecret,
         OPERATOR_MNEMONIC: secret(env, "OPERATOR_MNEMONIC"),
         LP_MNEMONIC: secret(env, "LP_MNEMONIC"),
@@ -191,10 +199,10 @@ function hexProblem(v: string): string {
 }
 
 export function redacted(c: Config): Record<string, unknown> {
-    const { OPERATOR_MNEMONIC, LP_MNEMONIC, DEV_ORACLE_SECRET, ORACLE_SECRET_KEY, ...rest } = c;
+    const { OPERATOR_MNEMONIC, LP_MNEMONIC, DEV_ORACLE_SECRET, ORACLE_SECRET_KEY, REDSTONE_API_KEY, ...rest } = c;
     const origin = (u: string) => (URL.canParse(u) ? `${new URL(u).protocol}//${new URL(u).host}` : "[invalid url]");
     const urls = Object.entries(rest)
         .filter(([k, v]) => /_URLS?$/.test(k) && v !== undefined)
         .map(([k, v]) => [k, Array.isArray(v) ? v.map(String).map(origin) : origin(String(v))]);
-    return { ...rest, ...Object.fromEntries(urls), OPERATOR_MNEMONIC: !!OPERATOR_MNEMONIC, LP_MNEMONIC: !!LP_MNEMONIC, DEV_ORACLE_SECRET: !!DEV_ORACLE_SECRET, ORACLE_SECRET_KEY: !!ORACLE_SECRET_KEY };
+    return { ...rest, ...Object.fromEntries(urls), REDSTONE_API_KEY: !!REDSTONE_API_KEY, OPERATOR_MNEMONIC: !!OPERATOR_MNEMONIC, LP_MNEMONIC: !!LP_MNEMONIC, DEV_ORACLE_SECRET: !!DEV_ORACLE_SECRET, ORACLE_SECRET_KEY: !!ORACLE_SECRET_KEY };
 }

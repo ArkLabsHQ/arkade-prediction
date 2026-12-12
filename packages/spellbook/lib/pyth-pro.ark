@@ -1,0 +1,17 @@
+pragma arkade ^0.2.0;
+
+library PythPro {
+  function price(bytes signer, int feedId, bytes payload, signature sig, int ts) int {
+    require(size(payload) == 28, "payload shape");
+    bytes h = digest(payload, 4);
+    require(checkSigFromStack(sig, signer, h), "pyth signature");
+    require(bytes2int(reverseBytes(substr(payload, 0, 4)) + int2bytes(0, 1)) == 2479346549, "magic");
+    require(bytes2int(reverseBytes(substr(payload, 4, 8))) == ts, "timestamp");
+    require(substr(payload, 13, 1) == int2bytes(1, 1), "one feed");
+    require(bytes2int(reverseBytes(substr(payload, 14, 4)) + int2bytes(0, 1)) == feedId, "feed");
+    require(substr(payload, 18, 2) == int2bytes(1, 1) + int2bytes(0, 1), "price only");
+    int value = bytes2int(reverseBytes(substr(payload, 20, 8)));
+    require(value > 0, "price");
+    return value;
+  }
+}

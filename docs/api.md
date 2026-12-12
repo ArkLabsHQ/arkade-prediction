@@ -6,7 +6,7 @@ which has no authentication and must be reachable only through an access-control
 `/api/dev/*` exists only when `DEV_ENDPOINTS=true` (regtest).
 
 The server never holds user keys. Browsers (and the CLI) build, sign and submit their own Arkade
-transactions with `src/core/actions.ts` directly against arkd/emulator (CORS is open on both), then tell
+transactions with `src/core/actions.ts` directly against arkd with its integrated signer (or the configured legacy emulator), then tell
 the server about new orders. The server only trusts what it re-reads from the Arkade indexer, and the browser
 audits each market (`src/core/audit.ts`, `src/web/verify.ts`) before its first money-moving action.
 
@@ -18,8 +18,8 @@ disabled in the app), `closed`, `resolving`, `resolved`, `failed`, `hidden`. `Ma
 | Method | Path | Body / query | Response |
 |---|---|---|---|
 | GET | `/api/health/live` | | `{ ok: true }` (process up) |
-| GET | `/api/health/ready` | | `{ ok, components: {db, arkd, emulator, writer, oracle} }`; 503 if db/arkd down |
-| GET | `/api/config` | | `ConfigJson` |
+| GET | `/api/health/ready` | | `{ ok, components: {db, arkd, legacySigner?, executor?, writer, oracle} }` with HTTP 503 for database, arkd or configured Executor watch failures |
+| GET | `/api/config` | | `ConfigJson` includes `autoClaim` for keeper support and `demoOracleKey` on eligible regtest instances |
 | GET | `/api/markets` | `?status=open&kind=&q=&limit=&cursor=` | `{ markets: MarketJson[], next: string \| null }` |
 | GET | `/api/markets/:id` | | `MarketJson` |
 | GET | `/api/markets/:id/offers` | `?status=open` | `{ offers: OfferJson[] }` |
