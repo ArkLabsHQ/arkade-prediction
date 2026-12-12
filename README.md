@@ -32,6 +32,16 @@ Cancel from **Portfolio → Open orders** to get the remainder back sooner. Othe
 
 In **Portfolio → Returned orders**, choose **Verify return**. The browser follows the funding output through renewals and partial fills, then checks the return transaction against your wallet, the remaining sats and the share balance. You can retry if the indexer is still catching up.
 
+## Resume an unfinished market
+
+Reopen [Portfolio](http://127.0.0.1:41900/portfolio) with the original wallet in the same browser and choose **Continue market setup**. You can also reopen **Create** directly.
+
+- If issuance finished, check both shares, the reserve and collateral. Choose **Fund vault and publish** to authorize the deposit.
+- If the wallet already signed the deposit, Create checks its original transaction. It can finish that transaction and publish the funded market, or open a matching market that was already published. It never submits a replacement deposit on page load.
+- If the interruption came before the wallet saved signed checkpoints, **Check transaction** looks for confirmation. An unconfirmed transaction without checkpoints stays pending. Check wallet activity and keep the draft. With less than a minute before close, Create stops new funding and publication. A funded but unpublished vault can remain locked.
+
+The draft and transaction IDs stay in this browser. Signed checkpoints are encrypted with the wallet key. Keep the browser data until the market opens. A recovery phrase alone cannot restore this draft.
+
 ## Recover an interrupted order
 
 If listing stops partway through, reopen [Portfolio](http://127.0.0.1:41900/portfolio) in the same browser with the original wallet. Keep the tab open. Portfolio checks the order history and the original funding output on load and every 20 seconds. If the market still accepts the order, it can finish listing without signing or sending a second deposit. It also recognizes an order that already filled.
@@ -84,6 +94,8 @@ pnpm regtest:down
 Run the browser tests with the app up. With at least one listed market, `pnpm test:saved` checks bookmarks, search, separate browser profiles, storage failures and updates between tabs without funding a wallet.
 
 `pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, saves the market before wallet setup, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer, then reopen Portfolio and check its automatic receipt without the local activity log. The test also interrupts the market page’s proof request and checks that retrying restores the same verified payment. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
+
+Run `pnpm test:markets --resume-create --resolve` to close the creator tab after share issuance, before vault finalization and after publication. The test reopens setup from Portfolio, checks for exactly two transaction submissions and one publication, then trades and verifies the offline payout.
 
 Run `pnpm test:markets --enable-later --resolve` to buy without automatic payout, enable it in Portfolio, withdraw, then enable it again on the market page. The browser test checks the offline winner’s payout and the losing seller’s deposit return. Omit `--resolve` for a faster check through the second deposit.
 

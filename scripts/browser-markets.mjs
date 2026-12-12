@@ -10,7 +10,7 @@ assert(local.has(base.hostname), "Browser test only runs against loopback");
 async function api(path) {
     const read = () => fetch(new URL(path, base), { signal: AbortSignal.timeout(10_000), redirect: "error" });
     const response = await read().catch((error) => {
-        if (!["UND_ERR_SOCKET", "ECONNRESET"].includes(error.cause?.code)) throw error;
+        if (error.name !== "TimeoutError" && !["UND_ERR_SOCKET", "ECONNRESET"].includes(error.cause?.code)) throw error;
         return read();
     });
     assert(response.ok, `GET ${path}: ${response.status}`);
@@ -38,6 +38,7 @@ const returnUnlisted = process.argv.includes("--return-unlisted");
 const expireOrder = process.argv.includes("--expire-order");
 const cancelBid = process.argv.includes("--cancel-bid");
 const enableLater = process.argv.includes("--enable-later");
+const resumeCreate = process.argv.includes("--resume-create");
 assert([interruptListing, lostListingReply, returnUnlisted, expireOrder, cancelBid, enableLater].filter(Boolean).length <= 1, "Choose one order journey");
 assert(!withResolution || !(expireOrder || cancelBid), "A returned order has no buyer payout to resolve");
 const browser = await chromium.launch();
@@ -95,6 +96,135 @@ async function makeWallet(page, destination) {
     return { address, amount: Number(amountSats), script: hex.encode(ArkAddress.decode(address).pkScript) };
 }
 
+async function interruptCreationPost({ url, start, read, forward = false }) {
+    let captured;
+    await maker.route(url, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        const abort = () => route.abort().catch(() => undefined);
+        try {
+            const value = read(route.request().postDataJSON());
+            if (forward) {
+                const response = await route.fetch({ timeout: 20_000, maxRedirects: 0 });
+                assert(response.ok(), "Interrupted POST returned " + response.status());
+            }
+            captured = { value, abort };
+        } catch (error) {
+            captured = { error, abort };
+        }
+    });
+    await start();
+    await expect.poll(() => !!captured, { timeout: 45_000, intervals: [100, 500] }).toBe(true);
+    try {
+        if (url.endsWith("/v1/tx/finalize") && !captured.error) {
+            assert(await maker.evaluate(txid => {
+                const key = Object.keys(localStorage).find(k => k.startsWith("apm.createDraft."));
+                const pending = key && JSON.parse(localStorage.getItem(key)).pending;
+                return pending?.txid === txid && !!pending.sealed?.ciphertext && !pending.checkpoints;
+            }, captured.value), "The wallet sealed the signed checkpoints before finalization");
+        }
+        await maker.close();
+    } finally {
+        await captured.abort();
+    }
+    if (captured.error) throw captured.error;
+    maker = observe(await makerContext.newPage());
+    return captured.value;
+}
+
+async function recoverCreation(makerWallet, create) {
+    const createUrl = new URL("/create", base).href;
+    const submit = new URL("/v1/tx/submit", arkServer).href;
+    const finalize = new URL("/v1/tx/finalize", arkServer).href;
+    const publish = new URL("/api/markets", base).href;
+    const finalizations = [];
+    let submissions = 0;
+    let registrations = 0;
+    const track = request => {
+        if (request.method() !== "POST") return;
+        if (request.url() === submit) submissions++;
+        if (request.url() === finalize) finalizations.push(request.postDataJSON().arkTxid);
+        if (request.url() === publish) registrations++;
+    };
+    const finalizedId = ({ arkTxid }) => {
+        assert.match(arkTxid, /^[0-9a-f]{64}$/);
+        return arkTxid;
+    };
+    makerContext.on("request", track);
+    try {
+        step("Close the creator after share issuance finalizes but before its reply");
+        const genesisTxid = await interruptCreationPost({ url: finalize, start: create, read: finalizedId, forward: true });
+
+        step("Reopen the draft and recover issued shares without submitting another transaction");
+        await maker.goto(new URL("/portfolio", base).href);
+        const savedMarket = panel(maker, "Unfinished market");
+        await expect(savedMarket).toContainText(question);
+        await savedMarket.getByRole("link", { name: "Continue market setup", exact: true }).click();
+        const fund = maker.getByRole("button", { name: "Fund vault and publish", exact: true });
+        await expect(fund).toBeEnabled({ timeout: 45_000 });
+        assert.equal(submissions, 1);
+        assert.equal(registrations, 0);
+        const rules = maker.locator(".create-terms");
+        await rules.locator("summary").click();
+        await expect(rules).toContainText("Aurora wins if it finishes ahead of Boreal");
+        await expect(rules.locator("code")).toHaveText(/^[0-9a-f]{64}$/);
+        if (process.env.APM_CAPTURE_DIR) {
+            const resume = maker.locator(".create-resume");
+            try {
+                for (const width of [320, 1440]) {
+                    await maker.setViewportSize({ width, height: 900 });
+                    await resume.scrollIntoViewIfNeeded();
+                    assert(await maker.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Market draft overflow");
+                    await resume.screenshot({ path: process.env.APM_CAPTURE_DIR + "/create-recovered-" + width + ".png" });
+                }
+            } finally {
+                await maker.setViewportSize({ width: 1440, height: 940 });
+            }
+        }
+
+        step("Close the creator while vault finalization is still waiting to be sent");
+        const vaultTxid = await interruptCreationPost({ url: finalize, start: () => fund.click(), read: finalizedId });
+        assert.notEqual(vaultTxid, genesisTxid);
+        assert.equal(submissions, 2);
+        assert.equal(registrations, 0);
+
+        step("Recover vault funding and close the creator after publication but before its reply");
+        const marketId = await interruptCreationPost({
+            url: publish,
+            start: () => maker.goto(createUrl),
+            read: request => {
+                assert.match(request.marketId, /^[0-9a-f]{32}$/);
+                assert.equal(request.genesisTxid, genesisTxid);
+                assert.equal(request.vaultTxid, vaultTxid);
+                return request.marketId;
+            },
+            forward: true,
+        });
+
+        step("Reopen the published market without repeating funding or registration");
+        await maker.goto(createUrl);
+        await expect(maker).toHaveURL(new URL("/markets/" + marketId, base).href, { timeout: 45_000 });
+        const published = await api("/api/markets/" + marketId);
+        assert.equal(published.genesisTxid, genesisTxid);
+        assert.equal(published.vaultTxid, vaultTxid);
+        assert.equal(submissions, 2);
+        assert.deepEqual(finalizations, [genesisTxid, vaultTxid, vaultTxid]);
+        assert.equal(registrations, 1);
+        const saved = await maker.evaluate(script => ({
+            draftCleared: localStorage.getItem("apm.createDraft." + script) === null,
+            entries: JSON.parse(localStorage.getItem("apm.log." + script) ?? "[]")
+                .filter(entry => entry.kind === "genesis" || entry.kind === "vault")
+                .map(({ kind, marketId, txid, status }) => ({ kind, marketId, txid, status })),
+        }), makerWallet.script);
+        assert(saved.draftCleared, "The published draft is cleared");
+        assert.deepEqual(saved.entries.filter(entry => entry.marketId === marketId), [
+            { kind: "vault", marketId, txid: vaultTxid, status: "confirmed" },
+            { kind: "genesis", marketId, txid: genesisTxid, status: "confirmed" },
+        ]);
+    } finally {
+        makerContext.off("request", track);
+    }
+}
+
 try {
     step("Create and fund the market maker wallet");
     await maker.goto(new URL("/create", base).href);
@@ -109,7 +239,9 @@ try {
     await maker.getByLabel(/^Category/).fill("Sports");
     const close = Math.ceil((Date.now() + 315_000) / 60_000) * 60_000;
     await maker.getByLabel("Close time (local)", { exact: true }).fill(new Date(close).toISOString().slice(0, 16));
-    await maker.getByRole("button", { name: /^Create market and fund vault/ }).click();
+    const create = () => maker.getByRole("button", { name: /^Create market and fund vault/ }).click();
+    if (resumeCreate) await recoverCreation(makerWallet, create);
+    else await create();
     await expect(maker.getByRole("heading", { name: question, exact: true })).toBeVisible({ timeout: 60_000 });
     const marketPath = new URL(maker.url()).pathname;
     const marketId = marketPath.split("/").at(-1);

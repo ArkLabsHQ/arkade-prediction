@@ -1,9 +1,11 @@
 import { hex } from "@scure/base";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CARRIER_SATS } from "../../core/actions.js";
-import { MAX_TIMEOUT_AFTER_CLOSE_SECONDS, type MarketJson } from "../../shared/api.js";
-import { ApiError, api, enc } from "../api.js";
-import { MAX_SETS, VAULT_BASE_SATS, clearDraft, loadDraft, runCreate, saveDraft, type Chain, type CreateDraft, type Session } from "../chain.js";
+import { MAX_TIMEOUT_AFTER_CLOSE_SECONDS } from "../../shared/api.js";
+import { enc } from "../api.js";
+import type { Chain, Session } from "../chain.js";
+import { MAX_SETS, VAULT_BASE_SATS, clearDraft, readDraft, runCreate, saveDraft, type CreateDraft } from "../creation.js";
+import { canList } from "../creationRecovery.js";
 import { useApp } from "../ctx.js";
 import { Journey, PageTitle, WalletGate } from "../Flow.js";
 import { duration, fromUnix, n, sats, when } from "../format.js";
@@ -15,7 +17,6 @@ const MAX_QUESTION = 300;
 const MAX_RULES = 10_000;
 const MAX_LABEL = 40;
 const MIN_LEAD_SECONDS = 300;
-const MIN_LIST_SECONDS = 60;
 const DAY = 86_400;
 const DEFAULT_TIMEOUT_DAYS = 30;
 const CATEGORIES = ["Crypto", "Politics", "Sports", "Economics", "Science", "Culture"];
@@ -25,39 +26,12 @@ const pad = (x: number) => String(x).padStart(2, "0");
 const localInput = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const unixOf = (local: string) => Math.floor(new Date(local).getTime() / 1000);
 const checkpoint = (draft: CreateDraft) => draft.vaultTxid ? 3 : draft.genesisTxid && draft.assets ? 2 : 1;
-const canList = (draft: CreateDraft, now: number) => Number(draft.definition.closeAtUnix) >= now / 1000 + MIN_LIST_SECONDS;
-
 async function withDraftLock(script: string, work: () => Promise<void>): Promise<void> {
     if (!navigator.locks) return work();
     return navigator.locks.request(`apm.create.${script}`, { ifAvailable: true }, async (lock) => {
         if (!lock) throw new Error("Market creation is already running in another tab.");
         await work();
     });
-}
-
-function readDraft(script: string): CreateDraft | null {
-    const draft = loadDraft(script);
-    if (!draft) return null;
-    if (typeof draft.marketId !== "string" || typeof draft.network !== "string" || typeof draft.definition?.question !== "string" ||
-        !draft.definition?.outcomes?.every(label => typeof label === "string") || draft.definition.outcomes.length !== 2 ||
-        !/^\d+$/.test(draft.unitSats) || !/^\d+$/.test(draft.definition.closeAtUnix) || !/^\d+$/.test(draft.definition.timeoutAtUnix)) {
-        throw new Error("Invalid saved draft.");
-    }
-    return draft;
-}
-
-async function alreadyPublished(draft: CreateDraft): Promise<MarketJson | null> {
-    let market: MarketJson;
-    try {
-        market = await api<MarketJson>(`/api/markets/${enc(draft.marketId)}`);
-    } catch (error) {
-        if (error instanceof ApiError && error.status === 404) return null;
-        throw error;
-    }
-    if (market.genesisTxid !== draft.genesisTxid || market.vaultTxid !== draft.vaultTxid || market.id !== draft.marketId) {
-        throw new Error("The published market does not match your saved transactions. Your draft has been kept.");
-    }
-    return market;
 }
 
 export function CreatePage() {
@@ -88,82 +62,105 @@ function Creator({ session, chain }: { session: Session; chain: Chain }) {
     const now = useNow(30_000);
     const act = useAction();
     const inProgress = useRef(false);
-    const run = (d: CreateDraft, isNew: boolean) => {
+    const run = (d: CreateDraft, isNew: boolean, checkOnly = false) => {
         if (inProgress.current) return;
         inProgress.current = true;
         void act.run(async (step) => {
             try {
                 await withDraftLock(session.script, async () => {
                     const persisted = readDraft(session.script);
-                    if ((isNew && persisted) || (!isNew && persisted?.marketId !== d.marketId)) {
-                        setDraft(persisted);
+                    if (isNew ? persisted : JSON.stringify(persisted) !== JSON.stringify(d)) {
                         throw new Error("The saved draft changed in another tab. Review the current draft before continuing.");
                     }
-                    const selected = persisted ?? d;
-                    const active = selected.vaultTxid ? selected : { ...selected, vaultVersion: 3 as const };
-                    if (active.network !== config.network) throw new Error(`Open this draft on ${active.network} to continue.`);
-                    if (!active.vaultTxid && !canList(active, Date.now())) throw new Error("The close time has passed or is too near. The vault was not funded.");
-                    if (isNew || active.vaultVersion !== selected.vaultVersion) saveDraft(session.script, active);
-                    setDraft(active);
-                    if (active.vaultTxid) step("Checking publication");
-                    let market = active.vaultTxid ? await alreadyPublished(active) : null;
-                    if (market) clearDraft(session.script);
-                    else {
-                        if (!canList(active, Date.now())) throw new Error("This funded draft is not listed. Its close time has passed or is too near to publish.");
-                        market = await runCreate(chain, session, active, (message) => {
-                            setDraft(readDraft(session.script) ?? active);
-                            step(message);
-                        });
+                    if (d.network !== config.network || (d.deploymentId && d.deploymentId !== config.deploymentId)) {
+                        throw new Error("Open this draft on the original deployment.");
                     }
+                    const active = d.vaultTxid || d.pending ? d : { ...d, deploymentId: config.deploymentId, vaultVersion: 3 as const };
+                    saveDraft(session.script, active);
+                    setDraft(active);
+                    const market = await runCreate(chain, session, config, active, checkOnly || !!active.pending, message => {
+                        setDraft(readDraft(session.script) ?? active);
+                        step(message);
+                    });
                     void refreshHoldings();
-                    if (location.pathname === "/create") navigate(`/markets/${enc(market.id)}`);
+                    if (market && location.pathname === "/create") navigate("/markets/" + enc(market.id));
                 });
                 return null;
-            } catch (error) {
-                try { setDraft(readDraft(session.script)); } catch { setDraft(d); }
-                throw error;
             } finally {
+                try { setDraft(readDraft(session.script)); } catch { setDraft(d); }
                 inProgress.current = false;
             }
         });
     };
+    const checked = useRef(false);
+    useEffect(() => {
+        if (checked.current || !saved.draft) return;
+        checked.current = true;
+        const d = saved.draft;
+        if ((d.pending || d.vaultTxid) && d.deploymentId === config.deploymentId && d.network === config.network) {
+            run(d, false, true);
+        }
+    }, [saved.draft, config]);
     if (saved.failed) return <p className="notice danger" role="alert">Your saved draft could not be opened. Keep this browser's data so any funding information is preserved.</p>;
     if (!draft) return <Form session={session} action={act} onStart={(d) => run(d, true)} />;
 
     const late = !canList(draft, now);
-    const wrongNetwork = draft.network !== config.network;
+    const wrongNetwork = draft.network !== config.network || (!!draft.deploymentId && draft.deploymentId !== config.deploymentId);
     const current = checkpoint(draft);
+    const pending = draft.pending;
+    const funding = pending?.kind === "vault";
+    const title = act.busy ? "Creating market" : pending ? "Check your transaction" : current === 3 ? "Funded market" : current === 2 ? "Shares issued" : "Unfinished market";
+    const lock = VAULT_BASE_SATS + BigInt(draft.unitSats);
     return (
         <>
             <Journey steps={STEPS} current={current} label="Market creation" />
-            <Panel title={act.busy ? "Creating market" : "Unfinished market"} className="create-resume ticket">
+            <Panel title={title} className="create-resume ticket">
                 <p className="create-resume-question">{draft.definition.question}</p>
+                <div className="create-outcomes">
+                    {draft.definition.outcomes.map((label, i) => <span key={i}>1 {label}</span>)}
+                </div>
                 <p className="muted">
-                    {current === 3 ? "Your vault is funded. The remaining step is to publish the market."
-                        : current === 2 ? `Your shares were issued. Funding the vault will lock ${sats(VAULT_BASE_SATS + BigInt(draft.unitSats))}.`
-                            : "Your market definition is saved on this browser."}
+                    {pending ? "Checking the original " + (funding ? "vault funding" : "share issuance") + " transaction does not create a second payment."
+                        : current === 3 ? "Your vault is funded. Publication uses the existing deposit."
+                        : current === 2 ? "You have both shares. Funding the vault locks " + sats(lock) + " and publishes your market."
+                        : "Your market definition is saved on this browser."}
                 </p>
-                {(draft.genesisTxid || draft.vaultTxid) && (
+                <dl className="create-checkpoints">
+                    <dt>Trading closes</dt><dd>{when(fromUnix(draft.definition.closeAtUnix))}</dd>
+                    <dt>Resolver</dt><dd>{draft.oracleKey === session.pubkey ? "Your wallet" : "External oracle"}</dd>
+                    {!draft.vaultTxid && <><dt>Share collateral</dt><dd>{sats(draft.unitSats)}</dd>
+                        <dt>Locked reserve</dt><dd>{sats(VAULT_BASE_SATS)}</dd></>}
+                    {draft.genesisTxid && <><dt>Shares issued</dt><dd><Txid txid={draft.genesisTxid} /></dd></>}
+                    {draft.vaultTxid && <><dt>Vault funded</dt><dd><Txid txid={draft.vaultTxid} /></dd></>}
+                    {pending && <><dt>Awaiting confirmation</dt><dd><Txid txid={pending.txid} /></dd></>}
+                </dl>
+                <details className="create-terms">
+                    <summary>Rules and resolver key</summary>
+                    <p>{draft.definition.rules}</p>
                     <dl className="create-checkpoints">
-                        {draft.genesisTxid && <><dt>Shares issued</dt><dd><Txid txid={draft.genesisTxid} /></dd></>}
-                        {draft.vaultTxid && <><dt>Vault funded</dt><dd><Txid txid={draft.vaultTxid} /></dd></>}
+                        <dt>50/50 fallback</dt>
+                        <dd>{draft.definition.timeoutAtUnix === "0" ? "None" : when(fromUnix(draft.definition.timeoutAtUnix))}</dd>
                     </dl>
-                )}
-                {wrongNetwork && <p className="notice warn">Open this draft on {draft.network} to resume.</p>}
+                    <code>{draft.oracleKey}</code>
+                </details>
+                {wrongNetwork && <p className="notice warn">Open the original {draft.network} deployment to resume.</p>}
                 {late && !act.busy && (
                     <p className="notice warn">
-                        The close time ({when(fromUnix(draft.definition.closeAtUnix))}) is too near or has passed.
-                        {draft.vaultTxid ? " You can still check whether the market was already published." : " This draft cannot fund a new vault."}
+                        The close time is too near or has passed.
+                        {draft.vaultTxid || pending ? " You can still check the original transactions." : " This draft cannot fund a new vault."}
                     </p>
                 )}
                 <ActionStatus s={act} />
                 {!act.busy && (
                     <div className="row-actions">
-                        <button className="btn primary" type="button" disabled={wrongNetwork || (late && !draft.vaultTxid)} onClick={() => run(draft, false)}>
-                            {late && draft.vaultTxid ? "Check publication" : "Resume"}
+                        <button className="btn primary" type="button" disabled={wrongNetwork || (late && !draft.vaultTxid && !pending)} onClick={() => run(draft, false)}>
+                            {pending ? "Check transaction" : draft.vaultTxid ? (late ? "Check publication" : "Publish market")
+                                : current === 2 ? "Fund vault and publish" : "Resume creation"}
                         </button>
                         <button className="btn ghost" type="button" onClick={() => {
-                            if (!window.confirm(draft.vaultTxid
+                            if (!window.confirm(pending
+                                ? "This transaction may still complete. Clearing the draft removes its recovery information and could leave funds locked. Clear it anyway?"
+                                : draft.vaultTxid
                                 ? "This vault is funded. Clearing the draft will remove the local record and leave its collateral locked. Clear it anyway?"
                                 : "Clear this unfinished market from this browser?")) return;
                             void act.run(async () => {
@@ -276,7 +273,7 @@ function Form({ session, action, onStart }: { session: Session; action: ReturnTy
                 if (!balanceReady || action.busy) return;
                 onStart({
                     vaultVersion: 3, marketId: hex.encode(crypto.getRandomValues(new Uint8Array(16))),
-                    network: config.network,
+                    network: config.network, deploymentId: config.deploymentId,
                     definition: {
                         question: question.trim(), rules: rules.trim(), outcomes: [a, b], category: category.trim() || null,
                         closeAtUnix: String(closeUnix), timeoutAtUnix: String(timeoutUnix),

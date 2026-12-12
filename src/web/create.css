@@ -202,3 +202,23 @@
 @media (prefers-reduced-motion: reduce) {
     .create-page .create-oracle .radio { transition: none; }
 }
+
+.create-resume { width: min(100%, 700px); justify-self: center; align-self: center; }
+.create-resume .panel-body > .create-checkpoints {
+    border-block: 1px solid var(--line-2);
+    padding-block: 14px;
+    gap: 9px var(--s3);
+}
+.create-terms { font-size: 13px; overflow-wrap: anywhere; }
+.create-terms summary { cursor: pointer; color: var(--purple-hi); font-weight: 600; }
+.create-terms p { margin-block: var(--s3); white-space: pre-wrap; }
+.create-terms code { display: block; padding: var(--s2); background: var(--bg); margin-top: var(--s2); white-space: normal; }
+.create-resume .row-actions { justify-content: space-between; }
+.create-resume .create-outcomes span { animation: trade-appear .2s ease-out both; }
+@media (max-width: 520px) {
+    .create-resume .btn { flex: 1 1 100%; }
+    .create-page .create-resume .create-checkpoints { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .create-resume .create-outcomes span { animation: none; }
+}

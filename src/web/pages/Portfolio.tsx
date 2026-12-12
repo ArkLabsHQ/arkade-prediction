@@ -4,6 +4,7 @@ import { BINARY_VECTORS, redemptionPayout } from "../../core/payout.js";
 import type { CoinJson, MarketJson, OfferJson, TradeJson } from "../../shared/api.js";
 import { api, enc, useLive } from "../api.js";
 import { canEnablePayout, confirmPending, logged, payoutReview, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
+import { readDraft } from "../creation.js";
 import { useApp } from "../ctx.js";
 import { PageTitle, WalletGate } from "../Flow.js";
 import { reconcileOrder, returnUnlistedOrder } from "../orderListing.js";
@@ -232,12 +233,34 @@ function Body({ session }: { session: Session }) {
     const pending = log.filter((e) => PENDING.includes(e.status));
     const payouts = log.filter((e) => e.kind === "redeem" && e.status === "confirmed");
     const paid = payouts.reduce((s, e) => s + BigInt(e.sats ?? "0"), 0n);
-    const question = (id: string | null) => (id && index?.get(id)?.question) || id || "—";
+    let draft: ReturnType<typeof readDraft> = null;
+    let unreadable = false;
+    try {
+        draft = readDraft(session.script);
+    } catch {
+        unreadable = true;
+    }
+    const question = (id: string | null) => id === draft?.marketId ? draft.definition.question : (id && index?.get(id)?.question) || id || "—";
     const openOffers = server.data?.offers.filter((o) => o.status === "open") ?? [];
 
     return (
         <>
             <Balances />
+            {unreadable && <p className="notice warn" role="alert">Your unfinished market could not be opened. Keep this browser’s wallet data for recovery.</p>}
+            {draft && (
+                <Panel title="Unfinished market">
+                    <div className="account-choice">
+                        <div>
+                            <h3>{draft.definition.question}</h3>
+                            <p>{draft.pending ? "Check the original transaction before continuing."
+                                : draft.vaultTxid ? "Vault funded. Check whether your market was published."
+                                : draft.genesisTxid ? "Shares issued. Review the deposit before funding your market."
+                                : "Your market definition is saved in this browser."}</p>
+                        </div>
+                        <Link className="btn small primary" to="/create">Continue market setup</Link>
+                    </div>
+                </Panel>
+            )}
             <nav className="account-jumps" aria-label="Portfolio sections">
                 <a href="#positions">Positions</a>
                 <a href="#orders">Orders</a>
@@ -325,7 +348,7 @@ function Body({ session }: { session: Session }) {
                     {checkError && <p className="error" role="alert">{checkError}</p>}
                     {pending.length === 0 ? <p className="state">No pending actions in this browser.</p> : (
                         <ul className="plain pending">
-                            {pending.map((e) => <PendingItem key={e.id} e={e} session={session} question={question(e.marketId)} onListed={server.reload} checking={checking} />)}
+                            {pending.map((e) => <PendingItem draftId={draft?.marketId} key={e.id} e={e} session={session} question={question(e.marketId)} onListed={server.reload} checking={checking} />)}
                         </ul>
                     )}
                 </Panel>
@@ -342,7 +365,7 @@ function Body({ session }: { session: Session }) {
                     </Panel>
                 )}
                 <Panel title="Activity (this browser)">
-                    <History log={log.filter((e) => e.status !== "dismissed")} question={question} />
+                    <History draftId={draft?.marketId} log={log.filter((e) => e.status !== "dismissed")} question={question} />
                 </Panel>
             </section>
         </>
@@ -433,7 +456,8 @@ function WithdrawButton({ session, m, coin, onDone }: { session: Session; m: Mar
     );
 }
 
-function PendingItem({ e, session, question, onListed, checking }: {
+function PendingItem({ e, session, question, onListed, checking, draftId }: {
+    draftId?: string;
     e: LogEntry; session: Session; question: string; onListed(): void; checking: boolean;
 }) {
     const { chain, refreshHoldings } = useApp();
@@ -466,7 +490,7 @@ function PendingItem({ e, session, question, onListed, checking }: {
     return (
         <li className={listing ? "pending-order" : undefined}>
             <div><strong>{e.label}</strong> <span className="muted">· <Time t={e.at} /></span></div>
-            {e.marketId && <Link to={"/markets/" + enc(e.marketId)}>{question}</Link>}
+            {e.marketId && <Link to={draftId === e.marketId ? "/create" : "/markets/" + enc(e.marketId)}>{question}</Link>}
             <div className="small"><strong>{status}</strong>{e.txid && <> · <Txid txid={e.txid} /></>}</div>
             {e.error && !act.error && <p className="muted small">{e.error}</p>}
             {e.returnTxid ? <p className="small">Return transaction <Txid txid={e.returnTxid} /></p> : listing && <p>{instruction}</p>}
@@ -482,7 +506,7 @@ function PendingItem({ e, session, question, onListed, checking }: {
     );
 }
 
-function History({ log, question }: { log: LogEntry[]; question: (id: string | null) => string }) {
+function History({ log, question, draftId }: { draftId?: string; log: LogEntry[]; question: (id: string | null) => string }) {
     if (log.length === 0) return (
         <EmptyState title="No activity in this browser">Bets, listings and manual payouts made here will appear in this history.</EmptyState>
     );
@@ -495,7 +519,7 @@ function History({ log, question }: { log: LogEntry[]; question: (id: string | n
                         <tr key={e.id}>
                             <td data-label="Time"><Time t={e.at} /></td>
                             <td data-label="Action">{e.label}</td>
-                            <td data-label="Market">{e.marketId ? <Link to={`/markets/${enc(e.marketId)}`}>{question(e.marketId)}</Link> : "—"}</td>
+                            <td data-label="Market">{e.marketId ? <Link to={draftId === e.marketId ? "/create" : "/markets/" + enc(e.marketId)}>{question(e.marketId)}</Link> : "—"}</td>
                             <td data-label="Shares" className="num">{e.qty ? n(e.qty) : "—"}</td>
                             <td data-label="Sats" className="num">{e.sats ? n(e.sats) : "—"}</td>
                             <td data-label="Status">{STATUS_TEXT[e.status]}</td>

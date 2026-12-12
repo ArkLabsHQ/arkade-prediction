@@ -4,20 +4,18 @@ import {
 } from "@arkade-os/sdk";
 import { hex } from "@scure/base";
 import {
-    CARRIER_SATS, cancelOffer, execute, issueMarketAssets, openVault, postOffer, resolveMarket, spendableCoins, takeOffers,
+    CARRIER_SATS, cancelOffer, execute, postOffer, resolveMarket, spendableCoins, takeOffers,
     walletParty, type Ctx, type Party,
 } from "../core/actions.js";
 import type { Coin } from "../core/arkadeTx.js";
-import { identifyFundedVault } from "../core/audit.js";
 import { attestationMessage, evidenceDigest, signAttestation } from "../core/attestation.js";
 import { claimBoxContract, planClaimDeposit } from "../core/claimBox.js";
-import { bindingOf, type MarketDefinition } from "../core/definition.js";
-import { oracleSlots, slotSignatures, type ArkadeClient, type MarketAssets, type VaultTerms } from "../core/market.js";
+import { slotSignatures, type ArkadeClient, type VaultTerms } from "../core/market.js";
 import { offerContract, type OfferTerms, type Side } from "../core/offers.js";
 import { BINARY_VECTORS, type BinaryOutcome } from "../core/payout.js";
 import {
-    coinFromJson, offerTermsFromJson, offerTermsToJson, termsToJson, type BoxJson, type CertificateJson, type CoinJson,
-    type ConfigJson, type CreateMarketRequest, type MarketJson, type OfferJson, type Outcome, type PostOfferRequest, type RegisterBoxRequest,
+    coinFromJson, offerTermsFromJson, offerTermsToJson, type BoxJson, type CertificateJson, type CoinJson,
+    type ConfigJson, type MarketJson, type OfferJson, type Outcome, type PostOfferRequest, type RegisterBoxRequest,
 } from "../shared/api.js";
 import { api, enc } from "./api.js";
 import { hasIndexedOutput, reconcileFill } from "../core/confirmation.js";
@@ -396,81 +394,6 @@ export async function postOrder(chain: Chain, s: Session, config: ConfigJson, m:
             await sleep(1500);
         }
     }
-}
-
-// --- market creation --------------------------------------------------------------------------
-
-export const VAULT_BASE_SATS = CARRIER_SATS;
-export const MAX_SETS = 1000n;
-
-/** Everything needed to resume a half-finished creation after a reload or failure. */
-export interface CreateDraft {
-    vaultVersion?: 1 | 2 | 3;
-    marketId: string;
-    network: string;
-    definition: Omit<MarketDefinition, "outcomes" | "source"> & { outcomes: [string, string] };
-    oracleKey: string;
-    unitSats: string;
-    exitDelaySeconds: string;
-    genesisTxid?: string;
-    assets?: MarketAssets;
-    vaultTxid?: string;
-}
-
-const draftKey = (script: string) => `apm.createDraft.${script}`;
-export const loadDraft = (script: string): CreateDraft | null => JSON.parse(localStorage.getItem(draftKey(script)) ?? "null") as CreateDraft | null;
-export const saveDraft = (script: string, d: CreateDraft) => localStorage.setItem(draftKey(script), JSON.stringify(d));
-export const clearDraft = (script: string) => localStorage.removeItem(draftKey(script));
-
-export function draftTerms(chain: Chain, d: CreateDraft, assets: MarketAssets): VaultTerms {
-    const vaultVersion = d.vaultVersion ?? 3;
-    const unitSats = BigInt(d.unitSats);
-    const oracleKeys = oracleSlots([hex.decode(d.oracleKey)], 1);
-    const binding = bindingOf({
-        vaultVersion, network: d.network, arkSigner: chain.ark.serverKey, emulatorSigner: chain.ark.emulatorKey, marketId: d.marketId,
-        definition: { ...d.definition, source: null }, unitSats, assets, oracleKeys: oracleKeys.map((k) => hex.encode(k)), oracleThreshold: 1, oracleEpoch: 1,
-    });
-    return {
-        vaultVersion, assets, unitSats, capSats: (vaultVersion === 3 ? VAULT_BASE_SATS : 1000n) + MAX_SETS * unitSats, oracleKeys, oracleThreshold: 1, binding,
-        closeAt: BigInt(d.definition.closeAtUnix), timeoutAt: BigInt(d.definition.timeoutAtUnix), exitDelaySeconds: BigInt(d.exitDelaySeconds),
-    };
-}
-
-export async function runCreate(chain: Chain, s: Session, draft: CreateDraft, step: (msg: string) => void): Promise<MarketJson> {
-    let d = draft;
-    const name = d.definition.question.slice(0, 60);
-    if (!d.genesisTxid || !d.assets) {
-        step("Issuing market assets: CTRL plus 1 YES and 1 NO");
-        const g = await logged(chain, s, { kind: "genesis", label: `Issue assets: ${name}`, marketId: d.marketId },
-            (ctx) => issueMarketAssets(ctx, s.party, d.marketId, 1n).then((r) => ({ ...r, txid: r.genesisTxid })));
-        d = { ...d, genesisTxid: g.genesisTxid, assets: g.assets };
-        saveDraft(s.script, d);
-    }
-    const assets = d.assets!;
-    const terms = d.vaultTxid && d.vaultVersion === undefined
-        ? await identifyFundedVault(chain, d.genesisTxid!, d.vaultTxid, ([1, 2] as const).map(vaultVersion =>
-            ({ ...draftTerms(chain, { ...d, vaultVersion }, assets), vaultVersion })))
-        : draftTerms(chain, d, assets);
-    if (!d.vaultTxid && terms.timeoutAt === 0n) {
-        throw new Error("This unfinished market has no timeout, which listing now requires. Discard it and create it again; its vault was not funded.");
-    }
-    if (!d.vaultTxid) {
-        step("Waiting for the wallet to see the control asset");
-        await waitFor(async () => (await s.party.coins()).some((c) => c.assets?.some((a) => a.assetId === assets.ctrl)), 90_000, "the control asset");
-        step("Funding the market vault");
-        const v = await logged(chain, s, { kind: "vault", label: `Open vault: ${name}`, marketId: d.marketId, sats: String(VAULT_BASE_SATS + terms.unitSats) },
-            (ctx) => openVault(ctx, s.party, terms, 1n, VAULT_BASE_SATS));
-        d = { ...d, vaultVersion: 3, vaultTxid: v.txid };
-        saveDraft(s.script, d);
-    }
-    step("Registering the market with the server");
-    const req: CreateMarketRequest = {
-        ...d.definition, oracle: { policy: "external-key", keys: [d.oracleKey], threshold: 1 }, marketId: d.marketId,
-        genesisTxid: d.genesisTxid!, vaultTxid: d.vaultTxid!, terms: termsToJson(terms),
-    };
-    const market = await api<MarketJson>("/api/markets", { body: req });
-    clearDraft(s.script);
-    return market;
 }
 
 // --- resolution -------------------------------------------------------------------------------
