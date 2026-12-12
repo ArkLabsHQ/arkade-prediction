@@ -472,7 +472,7 @@ function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef 
         const r = await postOrder(chain, session, config, m, terms, { side, outcome, price: price!, size: size!, minFill: minFill!, expiresAt: expiryUnix(expiry, customUnix) });
         void refreshHoldings();
         onChanged();
-        if (r.registerError) throw new Error(`Your order is funded (tx ${short(r.txid)}) but the server hasn't listed it yet: ${r.registerError}. Retry it from Portfolio, Pending.`);
+        if (r.registerError) throw new Error(`Your order is funded (tx ${short(r.txid)}) but the listing is unconfirmed. Open Portfolio to check the original order. ${r.registerError}`);
         return <>Order posted: {side === "buy" ? "bet on" : "cash out"} {n(size!)} {label} at {n(price!)} sats. <Txid txid={r.txid} /></>;
     });
 

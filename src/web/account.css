@@ -138,6 +138,17 @@
 .account-jumps span { color: var(--warn); font-size: 12px; }
 .account-order-warning { color: var(--warn); font-size: 12px; }
 
+ul.pending li.pending-order {
+    gap: 8px;
+    background: var(--bg);
+    padding: var(--s4);
+    font-size: 14px;
+    overflow-wrap: anywhere;
+}
+.pending-order .row-actions { margin-top: 4px; }
+.pending-order .small strong { color: var(--warn); }
+.pending-order .mono { white-space: nowrap; }
+
 .account-paid {
     display: flex;
     flex-wrap: wrap;

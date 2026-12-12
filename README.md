@@ -24,6 +24,14 @@ Select the bookmark beside a question on [Markets](http://127.0.0.1:41900/market
 
 Bookmarks store market IDs locally for this network and deployment. Anyone using the same browser profile can see them. You can save markets without a wallet. Restoring a wallet on another device won’t restore bookmarks.
 
+## Recover an interrupted order
+
+If listing stops partway through, reopen [Portfolio](http://127.0.0.1:41900/portfolio) in the same browser with the original wallet. Keep the tab open. Portfolio checks the order history and the original funding output on load and every 20 seconds. If the market still accepts the order, it can finish listing without signing or sending a second deposit. It also recognizes an order that already filled.
+
+Under **Activity → Pending**, a rejected listing can be retried if it is still eligible. **Cancel and return deposit** asks your wallet to return the unlisted order’s original sats and shares. Portfolio checks the return against the indexer before marking it complete. Already listed orders have their own cancellation control under **Open orders**.
+
+The listing request is saved locally before submission. A recovery phrase alone cannot reconstruct an unlisted order. Keep the browser data until the order appears or the deposit returns. Older pending orders with saved terms require a manual retry.
+
 ## Check an automatic payout
 
 Open [Portfolio](http://127.0.0.1:41900/portfolio) with the wallet that bought the shares. Under **Automatic payouts**, choose **Verify payouts** for a resolved market. Each receipt separates winnings from the deposit returned to your wallet. A losing share can still show a deposit return.
@@ -58,6 +66,8 @@ pnpm regtest:down
 Run the browser tests with the app up. With at least one listed market, `pnpm test:saved` checks bookmarks, search, separate browser profiles, storage failures and updates between tabs without funding a wallet.
 
 `pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, saves the market before wallet setup, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer, then reopen Portfolio and check its receipt without the local activity log. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
+
+Use `pnpm test:markets --interrupt-listing` or `--lost-listing-reply` to interrupt the maker before or after the server accepts the listing. Both check that the original order is listed exactly once after reopening Portfolio. The `--return-unlisted` variant simulates a refusal after funding, verifies the actual regtest return and sells the returned share.
 
 `pnpm test:browser` runs the Sprint demo. It checks mobile and desktop, paused and reduced motion, reopening a confirmed ticket, the actual payout and the market timeline. The renewal variant closes the tab, renews the purchased claim box in a regtest batch without the buyer key and verifies the batch ID and final return on the reopened ticket. `pnpm demo` exercises the four-trader CLI flow. `pnpm test:all` runs the unit, fill-planner and regtest suites. Three live RedStone tests require authenticated gateway access via `REDSTONE_API_KEY`. Signed replay tests run offline from the feed. Stop services with `pnpm regtest:down` to keep local volumes.
 

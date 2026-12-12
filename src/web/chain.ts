@@ -25,6 +25,7 @@ import { planFill, type Plan } from "./fills.js";
 import { errMsg } from "./format.js";
 import type { Keystore } from "./keystore.js";
 import { addLog, readLog, updateLog, type LogEntry } from "./txlog.js";
+import { reconcileOrder } from "./orderListing.js";
 import { checkLegs } from "./verify.js";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -120,19 +121,27 @@ export async function readHoldings(s: Session): Promise<Holdings> {
 export async function logged<T extends { txid: string }>(
     chain: Chain,
     s: Session,
-    entry: Omit<LogEntry, "id" | "at" | "status">,
+    entry: Omit<LogEntry, "id" | "at" | "status"> & { listing?: Omit<PostOfferRequest, "fundingTxid"> },
     run: (ctx: Ctx) => Promise<T>,
     record?: (r: T) => Partial<LogEntry>,
 ): Promise<T & { logId: string }> {
-    const logId = addLog(s.script, { ...entry, status: "signing" });
-    const ctx: Ctx = { ...chain.ctx, beforeSubmit: ({ txid }) => updateLog(s.script, logId, { txid, status: "submitting" }) };
+    const { listing, ...info } = entry;
+    const logId = addLog(s.script, { ...info, status: "signing" });
+    const ctx: Ctx = { ...chain.ctx, beforeSubmit: ({ txid }) => updateLog(s.script, logId, {
+        txid, status: "submitting", ...(listing && { post: { ...listing, fundingTxid: txid }, autoList: true }),
+    }) };
     try {
         const r = await run(ctx);
-        updateLog(s.script, logId, { txid: r.txid, status: "accepted", error: undefined, ...record?.(r) });
+        // Portfolio in another tab may already have reconciled this deposit.
+        if (!listing || readLog(s.script).find(e => e.id === logId)?.status === "submitting") {
+            updateLog(s.script, logId, { txid: r.txid, status: "accepted", error: undefined, ...record?.(r) });
+        }
         return { ...r, logId };
     } catch (e) {
-        const submitted = readLog(s.script).find((x) => x.id === logId)?.txid;
-        updateLog(s.script, logId, { status: submitted ? "uncertain" : "failed", error: errMsg(e) });
+        const current = readLog(s.script).find(x => x.id === logId);
+        if (current && (!listing || current.status === "signing" || current.status === "submitting")) {
+            updateLog(s.script, logId, { status: current.txid ? "uncertain" : "failed", error: errMsg(e) });
+        }
         throw e;
     }
 }
@@ -145,12 +154,26 @@ async function landed(ctx: Ctx, txid: string): Promise<boolean> {
     }
 }
 
-/** Moves accepted/uncertain entries to confirmed once the indexer serves their first output. */
-export async function confirmPending(chain: Chain, script: string): Promise<void> {
+export async function confirmPending(chain: Chain, session: Session): Promise<boolean> {
+    const { script } = session;
+    let listed = false;
     for (const e of readLog(script)) {
-        if (!e.txid || !["submitting", "accepted", "uncertain"].includes(e.status)) continue;
-        if (await landed(chain.ctx, e.txid)) updateLog(script, e.id, { status: "confirmed" });
+        if (!e.txid || !["submitting", "accepted", "uncertain", "unregistered"].includes(e.status)) continue;
+        if (e.kind === "post" && e.post) {
+            if (await reconcileOrder(chain, session, e.id).catch(() => undefined)) listed = true;
+        } else if (e.status !== "unregistered" && await landed(chain.ctx, e.txid)) {
+            if (e.kind === "post" && e.marketId) {
+                const book = await api<{ offers: OfferJson[] }>(`/api/markets/${enc(e.marketId)}/offers`).catch(() => undefined);
+                if (!book) continue;
+                if (!book.offers.some(o => o.id === e.txid + ":0" && o.marketId === e.marketId && o.terms.makerScript === script)) {
+                    updateLog(script, e.id, { status: "unregistered", error: "This older order has no saved listing terms. Keep its transaction ID for recovery." });
+                    continue;
+                }
+            }
+            updateLog(script, e.id, { status: "confirmed", error: undefined });
+        }
     }
+    return listed;
 }
 
 // --- offers -----------------------------------------------------------------------------------
@@ -258,20 +281,6 @@ export async function cancelFresh(ctx: Ctx, party: Party, o: OfferJson) {
     return cancelOffer(ctx, party, { terms: offerTermsFromJson(o.terms), coin });
 }
 
-/** The server finds the funding coin on the indexer, which can lag the submission by a moment. */
-export async function registerOffer(req: PostOfferRequest): Promise<OfferJson> {
-    let last: unknown;
-    for (let i = 0; i < 4; i++) {
-        try {
-            return await api<OfferJson>("/api/offers", { body: req });
-        } catch (e) {
-            last = e;
-            await sleep(1500);
-        }
-    }
-    throw last;
-}
-
 export interface OrderInput {
     side: Side;
     outcome: Outcome;
@@ -288,15 +297,26 @@ export async function postOrder(chain: Chain, s: Session, config: ConfigJson, m:
         expiresAt: o.expiresAt, reserveSats: CARRIER_SATS, exitDelaySeconds: BigInt(config.exitDelaySeconds),
     };
     const label = `${o.side === "buy" ? "Bid" : "Ask"} ${o.size} ${m.outcomes[o.outcome === "yes" ? 0 : 1]} @ ${o.price}`;
+    const contract = offerContract(chain.ark, terms);
+    if ((await spendableCoins(chain.ctx, contract.pkScript)).length) {
+        throw new Error("An order with these terms is already funded. Check Portfolio before placing another.");
+    }
     const r = await logged(chain, s, {
         kind: "post", label, marketId: m.id, outcome: o.outcome, qty: String(o.size), sats: o.side === "buy" ? String(o.size * o.price) : undefined,
+        listing: { marketId: m.id, terms: offerTermsToJson(terms) },
     }, (ctx) => postOffer(ctx, s.party, terms, o.size));
-    const req: PostOfferRequest = { marketId: m.id, terms: offerTermsToJson(terms), fundingTxid: r.txid };
-    try {
-        return { txid: r.txid, offer: await registerOffer(req) };
-    } catch (e) {
-        updateLog(s.script, r.logId, { status: "unregistered", post: req, error: errMsg(e) });
-        return { txid: r.txid, registerError: errMsg(e) };
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const offer = await reconcileOrder(chain, s, r.logId);
+            if (!offer && readLog(s.script).find(e => e.id === r.logId)?.status !== "confirmed") {
+                return { txid: r.txid, registerError: "Check the order in Pending." };
+            }
+            return { txid: r.txid, offer };
+        } catch (e) {
+            const entry = readLog(s.script).find(x => x.id === r.logId);
+            if (attempt === 3 || !entry?.autoList) return { txid: r.txid, registerError: errMsg(e) };
+            await sleep(1500);
+        }
     }
 }
 

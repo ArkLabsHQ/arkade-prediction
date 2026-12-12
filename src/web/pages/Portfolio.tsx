@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { BINARY_VECTORS, redemptionPayout } from "../../core/payout.js";
 import type { BoxJson, CoinJson, MarketJson, OfferJson, TradeJson } from "../../shared/api.js";
 import { api, enc, useLive } from "../api.js";
-import { confirmPending, logged, registerOffer, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
+import { confirmPending, logged, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
 import { useApp } from "../ctx.js";
 import { PageTitle, WalletGate } from "../Flow.js";
+import { reconcileOrder, returnUnlistedOrder } from "../orderListing.js";
 import { PayoutReceipts } from "../PayoutReceipts.js";
 import { canTradeMarket } from "../marketStatus.js";
 import { btc, errMsg, fromUnix, n, pct, sats, short } from "../format.js";
@@ -187,6 +188,7 @@ const STATUS_TEXT: Record<LogEntry["status"], string> = {
     uncertain: "Submission interrupted · outcome unknown",
     failed: "Failed",
     unregistered: "Funded · listing pending",
+    cancelled: "Cancelled · deposit returned",
     dismissed: "Dismissed",
 };
 
@@ -198,15 +200,19 @@ function Body({ session }: { session: Session }) {
     useLive(() => server.reload());
     const log = useLog(session.script);
     const [checking, setChecking] = useState(false);
+    const [checkError, setCheckError] = useState("");
     const check = useCallback(async () => {
         if (!chain) return;
         setChecking(true);
         try {
-            await confirmPending(chain, session.script);
+            if (await confirmPending(chain, session)) server.reload();
+            setCheckError("");
+        } catch (error) {
+            setCheckError(errMsg(error));
         } finally {
             setChecking(false);
         }
-    }, [chain, session.script]);
+    }, [chain, session, server.reload]);
     useEffect(() => {
         void check();
         const t = setInterval(() => void check(), 20_000);
@@ -300,9 +306,10 @@ function Body({ session }: { session: Session }) {
             <section id="activity" className="stack account-group" aria-labelledby="activity-title" tabIndex={-1}>
                 <h2 className="account-section-title" id="activity-title">Activity</h2>
                 <Panel title="Pending" actions={<button type="button" className="btn small" disabled={checking || !chain} onClick={() => void check()}>{checking ? "Checking…" : "Check now"}</button>}>
+                    {checkError && <p className="error" role="alert">{checkError}</p>}
                     {pending.length === 0 ? <p className="state">No pending actions in this browser.</p> : (
                         <ul className="plain pending">
-                            {pending.map((e) => <PendingItem key={e.id} e={e} script={session.script} question={question(e.marketId)} />)}
+                            {pending.map((e) => <PendingItem key={e.id} e={e} session={session} question={question(e.marketId)} onListed={server.reload} checking={checking} />)}
                         </ul>
                     )}
                 </Panel>
@@ -399,32 +406,49 @@ function WithdrawButton({ session, m, coin, onDone }: { session: Session; m: Mar
     );
 }
 
-function PendingItem({ e, script, question }: { e: LogEntry; script: string; question: string }) {
-    const [busy, setBusy] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-    const retry = async () => {
-        setBusy(true);
-        setError(null);
-        try {
-            await registerOffer(e.post!);
-            updateLog(script, e.id, { status: "accepted", error: undefined });
-        } catch (err) {
-            setError(errMsg(err));
-        } finally {
-            setBusy(false);
-        }
-    };
+function PendingItem({ e, session, question, onListed, checking }: {
+    e: LogEntry; session: Session; question: string; onListed(): void; checking: boolean;
+}) {
+    const { chain, refreshHoldings } = useApp();
+    const act = useAction();
+    const listing = e.kind === "post" && !!e.post;
+    const status = e.returnTxid ? "Checking the return to this wallet" : e.autoList ? "Checking your order"
+        : listing ? "Order not listed" : STATUS_TEXT[e.status];
+    const instruction = e.autoList ? "Portfolio will retry the original listing automatically. No new deposit is needed."
+        : e.returnOnly ? "Cancel to return the deposit and any shares to this wallet."
+        : "Retry the original listing or cancel to return the deposit and any shares to this wallet.";
+    const retry = () => act.run(async step => {
+        if (!chain) return null;
+        step("Checking your original deposit");
+        if (await reconcileOrder(chain, session, e.id, true)) onListed();
+        return null;
+    });
+    const cancel = () => act.run(async step => {
+        if (!chain) return null;
+        step("Checking the deposit and returning it to this wallet");
+        await returnUnlistedOrder(chain, session, e.id);
+        await reconcileOrder(chain, session, e.id);
+        await refreshHoldings();
+        return null;
+    });
+    const dismiss = () => act.run(async () => {
+        updateLog(session.script, e.id, { status: "dismissed" });
+        return null;
+    });
     return (
-        <li>
-            <div><strong>{e.label}</strong> <span className="muted">· {question} · <Time t={e.at} /></span></div>
-            <div className="small">
-                {STATUS_TEXT[e.status]}{e.txid && <> · <Txid txid={e.txid} /></>}{e.error && <span className="muted"> · {e.error}</span>}
-            </div>
-            <div className="row-actions">
-                {e.status === "unregistered" && e.post && <button type="button" className="btn small" disabled={busy} onClick={() => void retry()}>{busy ? "Listing…" : "Retry listing"}</button>}
-                <button type="button" className="btn small ghost" onClick={() => updateLog(script, e.id, { status: "dismissed" })}>Dismiss</button>
-            </div>
-            {error && <p className="error small" role="alert">{error}</p>}
+        <li className={listing ? "pending-order" : undefined}>
+            <div><strong>{e.label}</strong> <span className="muted">· <Time t={e.at} /></span></div>
+            {e.marketId && <Link to={"/markets/" + enc(e.marketId)}>{question}</Link>}
+            <div className="small"><strong>{status}</strong>{e.txid && <> · <Txid txid={e.txid} /></>}</div>
+            {e.error && !act.error && <p className="muted small">{e.error}</p>}
+            {e.returnTxid ? <p className="small">Return transaction <Txid txid={e.returnTxid} /></p> : listing && <p>{instruction}</p>}
+            {!e.returnTxid && <div className="row-actions">
+                {listing ? <>
+                    {!e.returnOnly && <button type="button" className="btn small" disabled={!chain || checking || act.busy} onClick={() => void retry()}>Retry listing</button>}
+                    {!e.autoList && <button type="button" className={e.returnOnly ? "btn small primary" : "btn small ghost"} disabled={!chain || checking || act.busy} onClick={() => void cancel()}>Cancel and return deposit</button>}
+                </> : <button type="button" className="btn small ghost" disabled={act.busy} onClick={() => void dismiss()}>Dismiss</button>}
+            </div>}
+            <ActionStatus s={act} />
         </li>
     );
 }
@@ -446,7 +470,7 @@ function History({ log, question }: { log: LogEntry[]; question: (id: string | n
                             <td data-label="Shares" className="num">{e.qty ? n(e.qty) : "—"}</td>
                             <td data-label="Sats" className="num">{e.sats ? n(e.sats) : "—"}</td>
                             <td data-label="Status">{STATUS_TEXT[e.status]}</td>
-                            <td data-label="Tx">{e.txid ? <Txid txid={e.txid} /> : "—"}</td>
+                            <td data-label="Tx">{e.txid ? <Txid txid={e.txid} /> : "—"}{e.returnTxid && <div>Return <Txid txid={e.returnTxid} /></div>}</td>
                         </tr>
                     ))}
                 </tbody>

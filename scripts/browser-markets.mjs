@@ -32,6 +32,10 @@ const other = "Boreal";
 const label = "Heat " + randomBytes(3).readUIntBE(0, 3);
 const question = `Will Aurora beat Boreal in ${label}?`;
 const withResolution = process.argv.includes("--resolve");
+const interruptListing = process.argv.includes("--interrupt-listing");
+const lostListingReply = process.argv.includes("--lost-listing-reply");
+const returnUnlisted = process.argv.includes("--return-unlisted");
+assert([interruptListing, lostListingReply, returnUnlisted].filter(Boolean).length <= 1, "Choose one listing failure mode");
 const browser = await chromium.launch();
 const makerContext = await browser.newContext({ viewport: { width: 1440, height: 940 }, timezoneId: "UTC", locale: "en-US" });
 const buyerContext = await browser.newContext({ viewport: { width: 390, height: 844 }, timezoneId: "UTC", locale: "en-US" });
@@ -43,7 +47,7 @@ const observe = (page) => {
     page.on("pageerror", (error) => errors.push(error.name));
     return page;
 };
-const maker = observe(await makerContext.newPage());
+let maker = observe(await makerContext.newPage());
 let buyer = observe(await buyerContext.newPage());
 const nav = (page, name) => page.getByRole("navigation", { name: "Main" }).getByRole("link", { name, exact: true });
 const panel = (page, name) => page.locator("section").filter({ has: page.getByRole("heading", { name, exact: true }) });
@@ -115,12 +119,113 @@ try {
     assert.match(market.vaultTxid, /^[0-9a-f]{64}$/);
 
     step("Post a sell order from the creator's seed share");
-    await maker.locator("#custom-price > summary").click();
-    await maker.getByRole("radiogroup", { name: "Order side", exact: true }).getByRole("radio", { name: "Cash out" }).check();
-    await maker.getByRole("radiogroup", { name: "Order outcome", exact: true }).getByRole("radio", { name: outcome }).check();
-    await maker.getByLabel(/^Price per share/).fill(String(price));
-    await maker.getByRole("button", { name: /^Post order: cash out 1 /i }).click();
-    await expect(maker.getByText(/^Order posted: cash out 1 Aurora/i)).toBeVisible({ timeout: 45_000 });
+    async function prepareAsk() {
+        await maker.locator("#custom-price > summary").click();
+        await maker.getByRole("radiogroup", { name: "Order side", exact: true }).getByRole("radio", { name: "Cash out" }).check();
+        await maker.getByRole("radiogroup", { name: "Order outcome", exact: true }).getByRole("radio", { name: outcome }).check();
+        await maker.getByLabel(/^Price per share/).fill(String(price));
+    }
+    await prepareAsk();
+    const post = maker.getByRole("button", { name: /^Post order: cash out 1 /i });
+    const marketOffers = () => api(`/api${marketPath}/offers`);
+    const makerLog = page => page.evaluate(script => JSON.parse(localStorage.getItem("apm.log." + script) ?? "[]"), makerWallet.script);
+    let funding;
+    const forwarded = [];
+    if (returnUnlisted) {
+        step("Refuse a listing after funding and return the original deposit and share");
+        await maker.route(new URL("/api/offers", base).href, route => route.fulfill({
+            status: 409, json: { code: "market-closed", error: "Market closed before listing" },
+        }), { times: 1 });
+        await post.click();
+        await expect(maker.getByRole("alert").filter({ hasText: "Market closed before listing" })).toBeVisible({ timeout: 45_000 });
+        await nav(maker, "Portfolio").click();
+        const pending = maker.locator("ul.pending li").filter({ hasText: question });
+        const cancel = pending.getByRole("button", { name: "Cancel and return deposit", exact: true });
+        await expect(cancel).toBeEnabled({ timeout: 20_000 });
+        await expect(pending.getByRole("button", { name: "Retry listing" })).toHaveCount(0);
+        const original = (await makerLog(maker)).find(e => e.marketId === marketId && e.kind === "post");
+        assert(original?.post && original.status === "unregistered");
+        for (const width of [320, 1440]) {
+            await maker.setViewportSize({ width, height: 900 });
+            await expect(cancel).toBeVisible();
+            assert(await maker.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Order recovery overflow");
+            if (process.env.APM_CAPTURE_DIR) await pending.screenshot({ path: process.env.APM_CAPTURE_DIR + "/unlisted-" + width + ".png" });
+        }
+        await cancel.click();
+        await expect(maker.getByText("Cancelled · deposit returned", { exact: true })).toBeVisible({ timeout: 45_000 });
+        const returned = (await makerLog(maker)).find(e => e.id === original.id);
+        assert.equal(returned.status, "cancelled");
+        assert.match(returned.returnTxid, /^[0-9a-f]{64}$/);
+        assert.equal((await marketOffers()).offers.length, 0);
+        const indexer = new RestIndexerProvider(arkServer.href);
+        const { vtxos } = await indexer.getVtxos({ outpoints: [original.txid, returned.returnTxid].map(txid => ({ txid, vout: 0 })) });
+        const deposit = vtxos.find(v => v.txid === original.txid && v.vout === 0);
+        const credit = vtxos.find(v => v.txid === returned.returnTxid && v.vout === 0);
+        assert.equal(deposit.arkTxId, returned.returnTxid);
+        assert.equal(credit.script, makerWallet.script);
+        assert.equal(credit.value, deposit.value);
+        assert.deepEqual(credit.assets, [{ assetId: market.terms.assets.yes, amount: 1n }]);
+        step("Place a new order with the returned share");
+        await maker.goto(new URL(marketPath, base).href);
+        await prepareAsk();
+    }
+    if (interruptListing || lostListingReply) {
+        const original = maker;
+        let held;
+        const listingUrl = new URL("/api/offers", base).href;
+        await original.route(listingUrl, async route => {
+            if (route.request().method() !== "POST") return route.continue();
+            const request = route.request().postDataJSON();
+            try {
+                const log = await makerLog(original);
+                const entries = log.filter(entry => entry.kind === "post" && entry.marketId === marketId);
+                assert.equal(entries.length, 1);
+                assert.equal(entries[0].txid, request.fundingTxid);
+                assert.deepEqual(entries[0].post, request);
+                if (lostListingReply) {
+                    const response = await route.fetch({ timeout: 15_000 });
+                    forwarded.push(request);
+                    assert(response.ok(), "Original registration returned " + response.status());
+                }
+                await route.abort("connectionreset");
+                held = { request };
+            } catch (error) {
+                held = { error };
+                await route.abort().catch(() => undefined);
+            }
+        });
+        step(interruptListing ? "Close the maker while listing is interrupted" : "Close the maker after the server lists the order but before its reply");
+        await post.click();
+        await expect.poll(() => !!held, { timeout: 45_000, intervals: [100] }).toBe(true);
+        if (held.error) throw held.error;
+        funding = held.request;
+        await maker.close();
+        const expectedId = funding.fundingTxid + ":0";
+        assert.deepEqual((await marketOffers()).offers.map(row => row.id), lostListingReply ? [expectedId] : []);
+        maker = observe(await makerContext.newPage());
+        maker.on("request", req => {
+            if (req.method() === "POST" && req.url() === listingUrl) forwarded.push(req.postDataJSON());
+        });
+        step("Reopen Portfolio and recover the same order automatically");
+        await maker.goto(new URL("/portfolio", base).href);
+        const open = panel(maker, "Open orders").getByRole("row")
+            .filter({ has: maker.getByRole("link", { name: question, exact: true }) });
+        await expect(open).toHaveCount(1, { timeout: 45_000 });
+        await expect(open).toContainText("Cash out " + outcome);
+        await expect(maker.getByText("No pending actions in this browser.", { exact: true })).toBeVisible({ timeout: 45_000 });
+        const indexedOffers = (await marketOffers()).offers;
+        assert.deepEqual(indexedOffers.map(row => row.id), [expectedId]);
+        assert.deepEqual(indexedOffers[0].terms, funding.terms);
+        const indexer = new RestIndexerProvider(arkServer.href);
+        const { vtxos } = await indexer.getVtxos({ scripts: [indexedOffers[0].script] });
+        assert.deepEqual(vtxos.map(coin => coin.txid + ":" + coin.vout), [expectedId]);
+        const entries = (await makerLog(maker)).filter(entry => entry.kind === "post" && entry.marketId === marketId);
+        assert.deepEqual(entries.map(entry => [entry.txid, entry.status]), [[funding.fundingTxid, "confirmed"]]);
+        assert.deepEqual(forwarded, [funding]);
+    } else {
+        await post.click();
+        await expect(maker.getByText(/^Order posted: cash out 1 Aurora/i)).toBeVisible({ timeout: 45_000 });
+    }
     const { offers: [offer] } = await api(`/api${marketPath}/offers?status=open`);
     assert(offer && offer.terms.side === "sell");
     assert.equal(offer.terms.makerScript, makerWallet.script);
@@ -178,6 +283,7 @@ try {
         .filter({ has: maker.getByRole("link", { name: question, exact: true }) });
     await expect(makerMatch).toContainText(/cash-out matched/i);
     await expect(makerMatch).toContainText(String(price));
+    if (funding) assert.deepEqual(forwarded, [funding]);
 
     if (withResolution) {
         step("Wait for the scheduled close with the buyer offline");
