@@ -5,13 +5,14 @@ import { BINARY_VECTORS, redemptionPayout, type BinaryOutcome } from "../../core
 import type { BoxJson, CertificateJson, MarketJson, OfferJson, Outcome } from "../../shared/api.js";
 import { api, enc, refreshOffers } from "../api.js";
 import {
-    cancelFresh, ensureBox, fillWithRetry, logged, oracleKeyFor, postOrder, resolveAsOracle, sendCertificate, type Chain, type Session,
+    canEnablePayout, cancelFresh, ensureBox, fillWithRetry, logged, oracleKeyFor, postOrder, resolveAsOracle, sendCertificate, type Chain, type Session,
 } from "../chain.js";
 import { useApp } from "../ctx.js";
 import { fillable, planFill, type Plan } from "../fills.js";
 import { WalletGate } from "../Flow.js";
 import { count, fromUnix, n, pct, sats, short, when } from "../format.js";
 import { canTradeMarket } from "../marketStatus.js";
+import { PayoutSetup } from "../PayoutSetup.js";
 import { ORDER_EXPIRIES, orderExpiry } from "../orderExpiry.js";
 import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction, useAsync } from "../ui.js";
 import { verifiedTerms } from "../verify.js";
@@ -249,6 +250,10 @@ function Ticket({ m, chain, session, onChanged, offers, offersError, retryOffers
                         </span>
                     </label>
                 )}
+                {side === "buy" && !boxed && holdings && !holdings.assets.size && (
+                    <p className="trade-caption">Your wallet also reserves {sats(CARRIER_SATS)} while it holds shares.
+                        {canEnablePayout(m, config) && " You can set up automatic payout later in Portfolio."}</p>
+                )}
                 {fullPlan ? <Preview plan={plan} side={side} unit={unit} label={label} deposit={deposit} />
                     : side === "buy" && <p className="trade-caption">Each winning share pays {sats(unit)}.</p>}
                 {fullPlan && (
@@ -352,6 +357,7 @@ function Position({ m, chain, session, onChanged }: Live) {
                     ))}
                 </dl>
             ) : !hasBox && !claimed && !boxes.loading && !boxes.error ? <p className="trade-caption">No shares held in this wallet for this market.</p> : null}
+            <PayoutSetup market={m} onChange={boxes.reload} />
             {!!boxes.error ? <ErrorBox error={boxes.error} onRetry={boxes.reload} /> : hasBox ? (
                 <div className="trade-automatic">
                     <div className="trade-state"><span className="trade-state-dot" aria-hidden="true" /><strong>{outcome ? "Automatic payout pending" : "Automatic payout on"}</strong></div>

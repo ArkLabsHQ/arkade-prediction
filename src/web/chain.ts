@@ -10,7 +10,7 @@ import {
 import type { Coin } from "../core/arkadeTx.js";
 import { identifyFundedVault } from "../core/audit.js";
 import { attestationMessage, evidenceDigest, signAttestation } from "../core/attestation.js";
-import { claimBoxContract } from "../core/claimBox.js";
+import { claimBoxContract, planClaimDeposit } from "../core/claimBox.js";
 import { bindingOf, type MarketDefinition } from "../core/definition.js";
 import { oracleSlots, slotSignatures, type ArkadeClient, type MarketAssets, type VaultTerms } from "../core/market.js";
 import { offerContract, type OfferTerms, type Side } from "../core/offers.js";
@@ -26,7 +26,7 @@ import { errMsg } from "./format.js";
 import type { Keystore } from "./keystore.js";
 import { addLog, readLog, updateLog, type LogEntry } from "./txlog.js";
 import { reconcileOrder } from "./orderListing.js";
-import { checkLegs } from "./verify.js";
+import { checkLegs, verifiedTerms } from "./verify.js";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -133,13 +133,13 @@ export async function logged<T extends { txid: string }>(
     try {
         const r = await run(ctx);
         // Portfolio in another tab may already have reconciled this deposit.
-        if (!listing || readLog(s.script).find(e => e.id === logId)?.status === "submitting") {
+        if ((!listing && !info.deposit) || readLog(s.script).find(e => e.id === logId)?.status === "submitting") {
             updateLog(s.script, logId, { txid: r.txid, status: "accepted", error: undefined, ...record?.(r) });
         }
         return { ...r, logId };
     } catch (e) {
         const current = readLog(s.script).find(x => x.id === logId);
-        if (current && (!listing || current.status === "signing" || current.status === "submitting")) {
+        if (current && ((!listing && !info.deposit) || current.status === "signing" || current.status === "submitting")) {
             updateLog(s.script, logId, { status: current.txid ? "uncertain" : "failed", error: errMsg(e) });
         }
         throw e;
@@ -156,11 +156,16 @@ async function landed(ctx: Ctx, txid: string): Promise<boolean> {
 
 export async function confirmPending(chain: Chain, session: Session): Promise<boolean> {
     const { script } = session;
-    let listed = false;
+    let changed = false;
     for (const e of readLog(script)) {
         if (!e.txid || !["submitting", "accepted", "uncertain", "unregistered"].includes(e.status)) continue;
-        if (e.kind === "post" && e.post) {
-            if (await reconcileOrder(chain, session, e.id).catch(() => undefined)) listed = true;
+        if (e.kind === "autopay") {
+            if (await confirmedDeposit(chain.ctx, e).catch(() => false)) {
+                updateLog(script, e.id, { status: "confirmed", error: undefined });
+                changed = true;
+            }
+        } else if (e.kind === "post" && e.post) {
+            if (await reconcileOrder(chain, session, e.id).catch(() => undefined)) changed = true;
         } else if (e.status !== "unregistered" && await landed(chain.ctx, e.txid)) {
             if (e.kind === "post" && e.marketId) {
                 const book = await api<{ offers: OfferJson[] }>(`/api/markets/${enc(e.marketId)}/offers`).catch(() => undefined);
@@ -173,7 +178,7 @@ export async function confirmPending(chain: Chain, session: Session): Promise<bo
             updateLog(script, e.id, { status: "confirmed", error: undefined });
         }
     }
-    return listed;
+    return changed;
 }
 
 // --- offers -----------------------------------------------------------------------------------
@@ -264,8 +269,81 @@ export async function ensureBox(chain: Chain, s: Session, m: MarketJson, terms: 
     const box = boxOf(chain.ark, s, terms);
     const req: RegisterBoxRequest = { marketId: m.id, owner: s.pubkey, ownerScript: s.script };
     const registered = await api<BoxJson>("/api/boxes", { body: req });
-    if (registered.script !== hex.encode(box.pkScript)) throw new Error("The server derived a different claim box script; refusing to buy into it");
+    if (registered.script !== hex.encode(box.pkScript) || registered.owner !== req.owner ||
+        registered.ownerScript !== req.ownerScript || registered.marketId !== req.marketId) {
+        throw new Error("The automatic payout registration does not match your wallet and market.");
+    }
     return box.pkScript;
+}
+
+export async function confirmedDeposit(ctx: Pick<Ctx, "indexer">, entry: Pick<LogEntry, "txid" | "deposit">) {
+    const { txid, deposit } = entry;
+    if (!txid || !deposit?.assets?.length || new Set(deposit.assets.map(a => a.assetId)).size !== deposit.assets.length) return false;
+    const { vtxos } = await ctx.indexer.getVtxos({ outpoints: [{ txid, vout: 0 }] });
+    const exact = vtxos.filter(v => v.txid === txid && v.vout === 0);
+    const coin = exact[0];
+    return exact.length === 1 && coin?.script === deposit.script && BigInt(coin.value) === CARRIER_SATS &&
+        coin.assets?.length === deposit.assets.length && deposit.assets.every(a =>
+            coin.assets!.some(v => a.assetId === v.assetId && a.amount === String(v.amount)));
+}
+
+export function canEnablePayout(m: MarketJson, config: ConfigJson) {
+    return config.autoClaim === true && m.terms?.vaultVersion === 3 && m.vault.phase === "open" &&
+        (m.status === "open" || m.status === "closed");
+}
+
+export function payoutReview(assets: ReadonlyMap<string, bigint>, market: MarketJson) {
+    if (!market.terms) return;
+    const ids = market.terms.assets;
+    const yes = assets.get(ids.yes) ?? 0n;
+    const no = assets.get(ids.no) ?? 0n;
+    if (!ids.yes || !ids.no || ids.yes === ids.no || yes < 0n || no < 0n || yes + no === 0n) return;
+    const reuseReserve = ![...assets].some(([id, count]) => count > 0n && id !== ids.yes && id !== ids.no);
+    return { yes, no, reuseReserve };
+}
+
+export async function enableAutomaticPayout(
+    chain: Chain, s: Session, config: ConfigJson, m: MarketJson, expected: NonNullable<ReturnType<typeof payoutReview>>,
+    step: (message: string) => void,
+) {
+    const run = async () => {
+        if (readLog(s.script).some(e => e.kind === "autopay" && e.marketId === m.id && e.txid &&
+            ["submitting", "accepted", "uncertain"].includes(e.status))) {
+            throw new Error("A previous transfer is still being checked. Open Pending in Portfolio before trying again.");
+        }
+        step("Checking your wallet and market");
+        const [latest, settings, key] = await Promise.all([
+            api<MarketJson>(`/api/markets/${enc(m.id)}`), api<ConfigJson>("/api/config"), s.identity.xOnlyPublicKey(),
+        ]);
+        if (!canEnablePayout(m, config) || !canEnablePayout(latest, settings) || settings.deploymentId !== config.deploymentId ||
+            settings.network !== config.network || latest.id !== m.id || latest.vaultTxid !== m.vaultTxid ||
+            latest.genesisTxid !== m.genesisTxid || JSON.stringify(latest.terms) !== JSON.stringify(m.terms)) {
+            throw new Error("Automatic payout is unavailable or the market changed. Refresh Portfolio.");
+        }
+        if (hex.encode(key) !== s.pubkey || hex.encode(s.party.script) !== s.script) throw new Error("Reopen the original wallet.");
+        const terms = await verifiedTerms(chain, config, m);
+        const coins = await s.party.coins();
+        if (expected.reuseReserve && coins.some(c => c.assets?.some(a => a.assetId !== terms.assets.yes && a.assetId !== terms.assets.no))) {
+            throw new Error("Other tokens now need the wallet reserve. Review the deposit again.");
+        }
+        const plan = planClaimDeposit(chain.ark, terms, { owner: key, ownerScript: s.party.script }, coins, expected);
+        step("Registering your payout address");
+        const box = await ensureBox(chain, s, m, terms);
+        const first = plan.outputs[0]!;
+        if (hex.encode(box) !== hex.encode(first.script)) throw new Error("Unexpected payout address.");
+        const deposit = { script: hex.encode(box), assets: first.assets!.map(a => ({ assetId: a.assetId, amount: String(a.amount) })) };
+        step("Moving the reviewed shares and deposit");
+        const result = await logged(chain, s, {
+            kind: "autopay", label: "Enable automatic payout", marketId: m.id, qty: String(expected.yes + expected.no),
+            sats: String(CARRIER_SATS), deposit,
+        }, ctx => execute(ctx, plan.inputs, plan.outputs, s.party));
+        step("Checking the deposit");
+        const confirmed = await waitFor(() => confirmedDeposit(chain.ctx, { txid: result.txid, deposit }), 10_000, "payout deposit")
+            .then(() => true, () => false);
+        if (confirmed) updateLog(s.script, result.logId, { status: "confirmed", error: undefined });
+        return { txid: result.txid, confirmed };
+    };
+    return globalThis.navigator?.locks ? navigator.locks.request("apm.autopay." + s.script + "." + m.id, run) : run();
 }
 
 /** Owner + operator leaf: moves one box coin, shares and carrier, back into the wallet. */

@@ -1,0 +1,55 @@
+.payout-setup {
+    --accent: var(--purple-hi);
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+    padding: var(--s3);
+    background: var(--bg);
+    border: 1px solid var(--line-2);
+    border-radius: 7px;
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    transition: border-color .2s ease-out;
+}
+
+.payout-setup[data-review="true"] { border-color: var(--accent); }
+.payout-setup-head, .payout-setup-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+.payout-setup-head > div { min-width: 0; flex: 1 1 155px; }
+.payout-setup-head a { display: block; margin-bottom: 4px; font-size: 14px; font-weight: 630; }
+.payout-setup p, .payout-review dt { color: var(--fg-2); }
+.payout-setup strong { color: var(--fg); }
+.payout-review { display: grid; min-width: 0; gap: 10px; animation: payout-receipt-in .2s ease-out; }
+.payout-review-details { display: grid; min-width: 0; gap: 8px; max-width: 66ch; }
+.payout-review dl { margin: 0; display: grid; gap: 6px; }
+@media (min-width: 900px) {
+    .account-portfolio .payout-review-details { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 5px 32px; max-width: 1050px; }
+    .account-portfolio .payout-review dl { grid-row: span 3; align-content: start; gap: 10px; }
+}
+.payout-review dl > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 3px 12px;
+    border-left: 2px solid var(--accent);
+    padding-left: 9px;
+}
+.payout-review dd { margin: 0; font-weight: 660; font-variant-numeric: tabular-nums; }
+.payout-review dd.mono { font-size: 12px; }
+.payout-setup-actions { justify-content: flex-start; }
+.payout-setup .action-status:empty { display: none; }
+.payout-setup .btn { white-space: normal; text-align: center; scroll-margin-block: 120px; }
+@media (max-width: 520px) {
+    .payout-setup .btn { flex: 1 1 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .payout-setup { transition: none; }
+    .payout-review { animation: none; }
+}

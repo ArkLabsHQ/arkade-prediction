@@ -1,7 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { Outcome, PostOfferRequest } from "../shared/api.js";
 
-export type ActionKind = "buy" | "sell" | "mint" | "merge" | "post" | "cancel" | "redeem" | "withdraw" | "genesis" | "vault" | "resolve";
+export type ActionKind = "buy" | "sell" | "mint" | "merge" | "post" | "cancel" | "redeem" | "autopay" | "withdraw" | "genesis" | "vault" | "resolve";
 
 /**
  * signing: built, not yet handed to Arkade. submitting: txid known, submission in flight.
@@ -25,6 +25,7 @@ export interface LogEntry {
     sats?: string;
     error?: string;
     post?: PostOfferRequest;
+    deposit?: { script: string; assets: { assetId: string; amount: string }[] };
     autoList?: boolean;
     returnOnly?: boolean;
     returnTxid?: string;

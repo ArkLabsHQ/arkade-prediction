@@ -2,13 +2,45 @@ import { describe, expect, it } from "vitest";
 import { networks, SingleKey } from "@arkade-os/sdk";
 import { postOffer, resolveMarket, spendableCoins, takeOffers, walletParty, mintSets, execute, type Ctx } from "../../src/core/actions.js";
 import { attestationMessage, evidenceDigest, signAttestation } from "../../src/core/attestation.js";
-import { autoClaim, claimBoxContract, claimBoxReceipts, claimReceipt } from "../../src/core/claimBox.js";
+import { autoClaim, claimBoxContract, claimBoxReceipts, claimReceipt, planClaimDeposit } from "../../src/core/claimBox.js";
 import { BINARY_VECTORS } from "../../src/core/payout.js";
 import { renewCovenantVtxos } from "../../src/core/renewal.js";
 import { arkProvider, connectArkade, expectCovenantRejection, faucet, indexerProvider, newWallet, randomP2TR, waitFor } from "./env.js";
-import { createMarket, network, walletSend } from "./market.js";
+import { coinAt, createMarket, network, walletSend } from "./market.js";
 
 describe("claim box: owner offline through renewal and payout", () => {
+    it("pays both wallet outcomes with one deposit and no second owner signature", async () => {
+        const ark = await connectArkade();
+        const ctx: Ctx = { ark, net: network(ark), indexer: indexerProvider };
+        const creator = await newWallet();
+        await faucet(await creator.wallet.getAddress(), 10_000);
+        await waitFor(async () => (await creator.wallet.getBalance()).available >= 10_000, { what: "creator funds" });
+        const party = await walletParty(creator.wallet, creator.identity);
+        const owner = { owner: await creator.identity.xOnlyPublicKey(), ownerScript: party.script };
+        const m = await createMarket(ark, creator, { base: 330n });
+        const terms = { ...m.terms, vaultVersion: 3 as const };
+        await waitFor(async () => (await party.coins()).some(c => c.txid === m.vaultCoin.txid && c.assets?.length === 2),
+            { what: "creator share pair" });
+        const plan = planClaimDeposit(ark, terms, owner, await party.coins(), { yes: 1n, no: 1n });
+        expect(plan.inputs).toHaveLength(1);
+        expect(plan.outputs).toHaveLength(1);
+        const sent = await execute(ctx, plan.inputs, plan.outputs, party);
+        const ticket = await coinAt(claimBoxContract(ark, terms, owner).pkScript, "share pair", sent.txid);
+        expect(ticket.value).toBe(330);
+        expect(ticket.assets).toHaveLength(2);
+
+        const evidence = evidenceDigest({ fixture: "claim-pair" });
+        const message = attestationMessage(m.binding, evidence, BINARY_VECTORS.invalid);
+        await resolveMarket(ctx, terms, "invalid", evidence, [signAttestation(m.oracleSecret, message)]);
+        await coinAt(m.resolved.invalid.pkScript, "resolved vault");
+        const paid = await autoClaim(ctx, terms, "invalid", owner, ticket);
+        expect((await coinAt(party.script, "payout and deposit", paid.txid)).value).toBe(1330);
+        expect(await claimBoxReceipts(ctx, terms, "invalid", owner)).toEqual({
+            receipts: [{ txid: paid.txid, payout: 1000n, deposit: 330n, yes: 1n, no: 1n }],
+            incomplete: 0,
+        });
+    });
+
     it("renews and redeems a holder's claims without the holder's key", { timeout: 900_000 }, async () => {
         const ark = await connectArkade();
         const ctx: Ctx = { ark, net: network(ark), indexer: indexerProvider };

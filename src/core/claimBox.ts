@@ -2,8 +2,8 @@ import { Transaction, type VirtualCoin } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { traceRenewals } from "../../packages/executor/src/history.js";
 import claimBoxArtifact from "../../contracts/artifacts/claim_box.json" with { type: "json" };
-import type { Coin } from "./arkadeTx.js";
-import { contractCoin, execute, type Ctx } from "./actions.js";
+import type { Coin, InputSpec, OutputSpec } from "./arkadeTx.js";
+import { CARRIER_SATS, changeOutput, contractCoin, execute, type Ctx, type WalletCoin } from "./actions.js";
 import { marketContracts, resolvedVault, type ArkadeClient, type Contract, type VaultTerms } from "./market.js";
 import { BINARY_VECTORS, redemptionPayout, type BinaryOutcome } from "./payout.js";
 import oldClaimBox from "../../contracts/legacy/claim_box.v2.json" with { type: "json" };
@@ -34,6 +34,52 @@ export function claimBoxContract(ark: ArkadeClient, terms: VaultTerms, o: BoxOwn
 }
 
 const held = (c: Coin, id: string) => (c.assets ?? []).filter((a) => a.assetId === id).reduce((s, a) => s + a.amount, 0n);
+
+export function planClaimDeposit(
+    ark: ArkadeClient, terms: VaultTerms, owner: BoxOwner, coins: WalletCoin[], expected: { yes: bigint; no: bigint },
+): { inputs: InputSpec[]; outputs: OutputSpec[] } {
+    if (terms.vaultVersion !== 3 || !terms.assets.yes || !terms.assets.no || terms.assets.yes === terms.assets.no) {
+        throw new Error("This market does not support automatic payout setup.");
+    }
+    if (owner.owner.length !== 32 || owner.ownerScript.length !== 34 || owner.ownerScript[0] !== 0x51 || owner.ownerScript[1] !== 32) {
+        throw new Error("The payout address is invalid.");
+    }
+    if (expected.yes < 0n || expected.no < 0n || expected.yes + expected.no === 0n) throw new Error("No shares to move.");
+    const { yes, no } = terms.assets;
+    const seen = new Set<string>();
+    const selected: WalletCoin[] = [];
+    const plain: WalletCoin[] = [];
+    for (const coin of coins) {
+        const id = coin.txid + ":" + coin.vout;
+        if (seen.has(id)) throw new Error("Duplicate wallet output. Refresh the wallet.");
+        seen.add(id);
+        if (("isSpent" in coin && coin.isSpent) || ("isSwept" in coin && coin.isSwept) || ("settledBy" in coin && coin.settledBy)) continue;
+        if (!Number.isSafeInteger(coin.value) || coin.value <= 0 || coin.assets?.some(a => a.amount <= 0n)) {
+            throw new Error("Unexpected wallet balance. Refresh the wallet.");
+        }
+        if (!coin.assets?.length) plain.push(coin);
+        else if (held(coin, yes) || held(coin, no)) selected.push(coin);
+    }
+    const total = (id: string) => selected.reduce((sum, coin) => sum + held(coin, id), 0n);
+    if (total(yes) !== expected.yes || total(no) !== expected.no) throw new Error("Your shares changed. Review the current balance before continuing.");
+    const assets = [{ assetId: yes, amount: expected.yes }, { assetId: no, amount: expected.no }].filter(a => a.amount > 0n);
+    let sats = selected.reduce((sum, coin) => sum + BigInt(coin.value), 0n);
+    const needsChange = selected.some(coin => coin.assets?.some(a => a.assetId !== yes && a.assetId !== no));
+    if (sats !== CARRIER_SATS || needsChange) {
+        for (const coin of plain.sort((a, b) => b.value - a.value)) {
+            if (sats >= 2n * CARRIER_SATS) break;
+            selected.push(coin);
+            sats += BigInt(coin.value);
+        }
+        if (sats < 2n * CARRIER_SATS) throw new Error("Add sats to your wallet to cover the refundable deposit and keep your change spendable.");
+    }
+    const inputs: InputSpec[] = selected.map(coin => ({ kind: "wallet", coin }));
+    const outputs = [
+        { script: claimBoxContract(ark, terms, owner).pkScript, amount: CARRIER_SATS, assets },
+        ...changeOutput({ script: owner.ownerScript }, inputs, sats - CARRIER_SATS, assets),
+    ];
+    return { inputs, outputs };
+}
 
 /** Permissionless: burns every claim in the box against the resolved vault and pays the owner. */
 export async function autoClaim(ctx: Ctx, terms: VaultTerms, outcome: BinaryOutcome, o: BoxOwner, box: Coin) {

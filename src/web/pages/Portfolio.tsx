@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { CARRIER_SATS } from "../../core/actions.js";
 import { BINARY_VECTORS, redemptionPayout } from "../../core/payout.js";
 import type { BoxJson, CoinJson, MarketJson, OfferJson, TradeJson } from "../../shared/api.js";
 import { api, enc, useLive } from "../api.js";
-import { confirmPending, logged, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
+import { canEnablePayout, confirmPending, logged, payoutReview, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
 import { useApp } from "../ctx.js";
 import { PageTitle, WalletGate } from "../Flow.js";
 import { reconcileOrder, returnUnlistedOrder } from "../orderListing.js";
+import { PayoutSetup } from "../PayoutSetup.js";
 import { PayoutReceipts } from "../PayoutReceipts.js";
 import { ReturnedOrders } from "../ReturnedOrders.js";
 import { canTradeMarket } from "../marketStatus.js";
@@ -32,6 +34,7 @@ export function Balances() {
                             <p><strong className="num balance">{n(b.available)}</strong> <span>sats</span></p>
                             <span className="muted small">{btc(b.available)}</span>
                         </div>
+                        {!!b.availableAssets?.length && <p className="muted small">The wallet also reserves {sats(CARRIER_SATS)} while it holds shares or other tokens.</p>}
                         {b.recoverable > 0 && <p className="account-inline-note">You also have {sats(b.recoverable)} in expired coins. They require recovery before you can spend them.</p>}
                         {holdingsError && <p className="error-text small">Showing your last balance. Refresh failed. {holdingsError}</p>}
                         {!config.devFaucet && b.available === 0 && <p className="muted small">Send sats to the Arkade address on your <Link to="/wallet">Wallet</Link> page.</p>}
@@ -206,14 +209,17 @@ function Body({ session }: { session: Session }) {
         if (!chain) return;
         setChecking(true);
         try {
-            if (await confirmPending(chain, session)) server.reload();
+            if (await confirmPending(chain, session)) {
+                server.reload();
+                void refreshHoldings();
+            }
             setCheckError("");
         } catch (error) {
             setCheckError(errMsg(error));
         } finally {
             setChecking(false);
         }
-    }, [chain, session, server.reload]);
+    }, [chain, session, server.reload, refreshHoldings]);
     useEffect(() => {
         void check();
         const t = setInterval(() => void check(), 20_000);
@@ -241,7 +247,7 @@ function Body({ session }: { session: Session }) {
                         : index ? <ClaimsTable index={index} holdings={holdings} />
                         : indexError ? <ErrorBox error={indexError} onRetry={() => void reloadIndex()} /> : <Loading what="markets" />}
                 </Panel>
-                <Boxes session={session} index={index} />
+                <Boxes session={session} index={index} deposits={log.filter(e => e.kind === "autopay" && e.status === "confirmed").length} />
             </section>
             <section id="orders" className="stack account-group" aria-labelledby="orders-title" tabIndex={-1}>
                 <h2 className="account-section-title" id="orders-title">Orders</h2>
@@ -338,17 +344,22 @@ function Body({ session }: { session: Session }) {
 
 const sharesIn = (c: CoinJson, assetId: string) => c.assets.filter((a) => a.assetId === assetId).reduce((s, a) => s + BigInt(a.amount), 0n);
 
-function Boxes({ session, index }: { session: Session; index: Map<string, MarketJson> | null }) {
-    const boxes = useAsync(() => api<{ boxes: BoxJson[] }>(`/api/boxes?ownerScript=${session.script}`).then((r) => r.boxes), [session.script]);
+function Boxes({ session, index, deposits }: { session: Session; index: Map<string, MarketJson> | null; deposits: number }) {
+    const { holdings, config } = useApp();
+    const candidates = holdings ? Array.from(index?.values() ?? []).filter(m => canEnablePayout(m, config) && payoutReview(holdings.assets, m)) : [];
+    const boxes = useAsync(() => api<{ boxes: BoxJson[] }>(`/api/boxes?ownerScript=${session.script}`).then((r) => r.boxes), [session.script, deposits]);
     useLive(() => boxes.reload());
     const rows = (boxes.data ?? []).flatMap((b) => b.coins.map((c) => ({ b, c, m: index?.get(b.marketId) })));
     const history = (boxes.data ?? []).filter(b => b.status === "claimed" || index?.get(b.marketId)?.vault.phase === "resolved");
     return (
         <Panel title="Automatic payouts">
+            {candidates.map(m => <PayoutSetup key={m.id} market={m} showMarket onChange={boxes.reload} />)}
             {!!boxes.error && boxes.data && <p className="account-inline-note">Could not refresh automatic payouts. Showing the last known status.</p>}
             {!boxes.data ? (boxes.error ? <ErrorBox error={boxes.error} onRetry={boxes.reload} /> : <Loading what="automatic payouts" />)
-                : rows.length === 0 && history.length === 0 ? (
-                    <EmptyState title="No automatic payouts yet">When you place a bet, choose “Get paid automatically” to send any winnings straight to your wallet.</EmptyState>
+                : rows.length === 0 && history.length === 0 && !candidates.length ? (
+                    <EmptyState title="No automatic payouts yet">{config.autoClaim
+                        ? "Choose “Get paid automatically” when placing a bet, or set it up here later for eligible shares in your wallet."
+                        : "Automatic payout setup is unavailable. Collect winnings from each market after settlement."}</EmptyState>
                 ) : rows.length > 0 && (
                     <div className="table-wrap">
                         <table className="data stacked">
@@ -399,7 +410,7 @@ function WithdrawButton({ session, m, coin, onDone }: { session: Session; m: Mar
             (ctx) => withdrawBox(ctx, session, terms, coin));
         onDone();
         void refreshHoldings();
-        return <>Moved to your wallet; you can cash out from the market page. <Txid txid={r.txid} /></>;
+        return <>Moved to your wallet. You can cash out from the market page. <Txid txid={r.txid} /></>;
     });
     return (
         <>
@@ -415,6 +426,7 @@ function PendingItem({ e, session, question, onListed, checking }: {
     const { chain, refreshHoldings } = useApp();
     const act = useAction();
     const listing = e.kind === "post" && !!e.post;
+    const deposit = e.kind === "autopay" && !!e.txid;
     const status = e.returnTxid ? "Checking the return to this wallet" : e.autoList ? "Checking your order"
         : listing ? "Order not listed" : STATUS_TEXT[e.status];
     const instruction = e.autoList ? "Portfolio will retry the original listing automatically. No new deposit is needed."
@@ -445,7 +457,8 @@ function PendingItem({ e, session, question, onListed, checking }: {
             <div className="small"><strong>{status}</strong>{e.txid && <> · <Txid txid={e.txid} /></>}</div>
             {e.error && !act.error && <p className="muted small">{e.error}</p>}
             {e.returnTxid ? <p className="small">Return transaction <Txid txid={e.returnTxid} /></p> : listing && <p>{instruction}</p>}
-            {!e.returnTxid && <div className="row-actions">
+            {deposit && <p>Checking that your shares and deposit reached automatic payout. No additional transfer is needed.</p>}
+            {!e.returnTxid && !deposit && <div className="row-actions">
                 {listing ? <>
                     {!e.returnOnly && <button type="button" className="btn small" disabled={!chain || checking || act.busy} onClick={() => void retry()}>Retry listing</button>}
                     {!e.autoList && <button type="button" className={e.returnOnly ? "btn small primary" : "btn small ghost"} disabled={!chain || checking || act.busy} onClick={() => void cancel()}>Cancel and return deposit</button>}

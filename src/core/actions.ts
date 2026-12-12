@@ -159,7 +159,7 @@ async function selectOnce(party: Party, sats: bigint, need: AssetAmount[]): Prom
 }
 
 /** Change output for `party`: leftover sats plus every asset the wallet inputs carried minus `spent`. */
-function changeOutput(party: Party, inputs: InputSpec[], satsLeft: bigint, spent: AssetAmount[] = [], received: AssetAmount[] = []): OutputSpec[] {
+export function changeOutput(party: Pick<Party, "script" | "keepAssetsApart">, inputs: InputSpec[], satsLeft: bigint, spent: AssetAmount[] = [], received: AssetAmount[] = []): OutputSpec[] {
     const left = holdings(inputs.filter((i) => i.kind === "wallet"));
     for (const a of spent) left.set(a.assetId, (left.get(a.assetId) ?? 0n) - a.amount);
     for (const a of received) left.set(a.assetId, (left.get(a.assetId) ?? 0n) + a.amount);

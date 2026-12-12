@@ -40,6 +40,14 @@ Under **Activity → Pending**, a rejected listing can be retried if it is still
 
 The listing request is saved locally before submission. A recovery phrase alone cannot reconstruct an unlisted order. Keep the browser data until the order appears or the deposit returns. Older pending orders with saved terms require a manual retry.
 
+## Set up automatic payout after buying
+
+Open **Portfolio → Automatic payouts** or **Your bets** on the market page. Choose **Set up automatic payout** to review your wallet address and the shares you hold directly. This works on v3 markets with automatic payouts enabled while trading is open or closed and the result is still pending. Shares returned from an order or withdrawn from automatic payout are eligible too.
+
+**Enable automatic payout** moves the shares shown for both outcomes of that market together with one refundable 330-sat deposit. If these are your only tokens, setup reuses the 330 sats reserved by your wallet. Otherwise the wallet keeps its reserve and setup uses 330 available sats. **Keep in wallet** closes the review without moving anything. Shares acquired later stay separate.
+
+To sell before close, choose **Withdraw to cash out** in Portfolio. It returns the shares and deposit to your wallet. If a transfer is interrupted, open **Activity → Pending** in the same browser. Portfolio checks the original transfer against the indexer before marking it confirmed.
+
 ## Check an automatic payout
 
 Open [Portfolio](http://127.0.0.1:41900/portfolio) with the wallet that bought the shares. Under **Automatic payouts**, choose **Verify payouts** for a resolved market. Each receipt separates winnings from the deposit returned to your wallet. A losing share can still show a deposit return.
@@ -74,6 +82,8 @@ pnpm regtest:down
 Run the browser tests with the app up. With at least one listed market, `pnpm test:saved` checks bookmarks, search, separate browser profiles, storage failures and updates between tabs without funding a wallet.
 
 `pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, saves the market before wallet setup, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer, then reopen Portfolio and check its receipt without the local activity log. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
+
+Run `pnpm test:markets --enable-later --resolve` to buy without automatic payout, enable it in Portfolio, withdraw, then enable it again on the market page. The browser test checks the offline winner’s payout and the losing seller’s deposit return. Omit `--resolve` for a faster check through the second deposit.
 
 Run `pnpm test:markets --expire-order` to leave a sell order open with both wallets offline through the real market deadline. The test checks the returned sats and share against the indexer and the Portfolio receipt. Use `pnpm test:markets --cancel-bid` to cancel a buy order and check that verification recovers from an interrupted indexer request.
 
