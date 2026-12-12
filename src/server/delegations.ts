@@ -5,10 +5,13 @@ import type { Config } from "./config.js";
 
 type Watch = { state: "pending" | "active" | "failed"; next: number };
 type Remote = Pick<CovenantRenewalExecutor, "ensure" | "ensureOfferSettlement">;
+type WatchLog = (msg: string, extra?: Record<string, unknown>) => void;
 
 export class Delegations {
     private watches = new Map<string, Watch>();
     private seen = new Set<string>();
+    private renewals = new Map<string, () => Promise<void>>();
+    private settlements = new Map<string, () => Promise<void>>();
     private outstanding = 0;
 
     static from(cfg: Config) {
@@ -18,18 +21,14 @@ export class Delegations {
 
     constructor(private remote: Remote, private window: number) {}
 
-    watch(id: string, derive: () => Contract, log: (msg: string, extra?: Record<string, unknown>) => void, settle = false) {
+    watch(id: string, derive: () => Contract, log: WatchLog, settle = false) {
         this.seen.add(id);
         const previous = this.watches.get(id);
         if (previous && previous.next > Date.now()) return;
-        if (this.outstanding >= 8) {
-            if (!previous) this.watches.set(id, { state: "pending", next: 0 });
-            return;
-        }
         const watch: Watch = { state: previous?.state ?? "pending", next: Infinity };
         this.watches.set(id, watch);
-        this.outstanding++;
-        void (async () => {
+        const queue = settle ? this.settlements : this.renewals;
+        queue.set(id, async () => {
             try {
                 const contract = derive();
                 const artifact = artifactFor(contract.program);
@@ -37,22 +36,43 @@ export class Delegations {
                 const result = settle
                     ? await this.remote.ensureOfferSettlement(artifact, contract)
                     : await this.remote.ensure(artifact, contract, { beforeExpirySeconds: this.window });
-                if (previous?.state !== "active") log("executor watch active", { id, delegation: result.id });
+                if (this.watches.get(id) !== watch) return;
                 watch.state = "active";
                 watch.next = Date.now() + 300_000;
+                if (previous?.state !== "active") log("executor watch active", { id, delegation: result.id });
             } catch (error) {
+                if (this.watches.get(id) !== watch) return;
                 watch.state = "failed";
                 watch.next = Date.now() + 15_000;
                 log("executor watch unavailable", { id, reason: error instanceof Error ? error.name : "unavailable" });
-            } finally {
-                this.outstanding--;
             }
-        })();
+        });
     }
 
     finishPass() {
-        for (const id of this.watches.keys()) if (!this.seen.has(id)) this.watches.delete(id);
+        for (const id of this.watches.keys()) {
+            if (this.seen.has(id)) continue;
+            this.watches.delete(id);
+            this.renewals.delete(id);
+            this.settlements.delete(id);
+        }
         this.seen.clear();
+        this.drain();
+    }
+
+    private drain() {
+        while (this.outstanding < 8) {
+            const queue = this.settlements.size ? this.settlements : this.renewals;
+            const job = queue.entries().next().value;
+            if (!job) return;
+            const [id, run] = job;
+            queue.delete(id);
+            this.outstanding++;
+            void run().finally(() => {
+                this.outstanding--;
+                this.drain();
+            });
+        }
     }
 
     health() {

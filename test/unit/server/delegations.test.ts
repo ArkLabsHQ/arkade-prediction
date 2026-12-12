@@ -19,10 +19,12 @@ afterEach(() => vi.useRealTimers());
 
 function harness() {
     const requests: { resolve(value: ExecutorDelegation): void; reject(error: Error): void }[] = [];
-    const ensure = vi.fn(() => new Promise<ExecutorDelegation>((resolve, reject) => {
+    const request = () => new Promise<ExecutorDelegation>((resolve, reject) => {
         requests.push({ resolve, reject });
-    }));
-    const remote = { ensure, ensureOfferSettlement: ensure };
+    });
+    const ensure = vi.fn(request);
+    const ensureOfferSettlement = vi.fn(request);
+    const remote = { ensure, ensureOfferSettlement };
     const manager = new Delegations(remote, 3600);
     const derive = vi.fn(() => contract);
     const log = vi.fn();
@@ -34,7 +36,7 @@ function harness() {
         id: index + 1, inputs: [], status: "active", templateId: "test-template", variables: {},
     });
     const reject = (index: number) => requests[index]!.reject(new Error("Executor disconnected"));
-    return { manager, ensure, derive, log, pass, resolve, reject };
+    return { manager, ensure, ensureOfferSettlement, derive, log, pass, resolve, reject };
 }
 
 describe("keeper executor watches", () => {
@@ -59,7 +61,7 @@ describe("keeper executor watches", () => {
         expect(h.log).toHaveBeenCalledExactlyOnceWith("executor watch active", { id: "vault", delegation: 1 });
     });
 
-    it("allows eight concurrent remote requests and services the remainder on the next pass", async () => {
+    it("allows eight concurrent requests and starts queued watches as slots open", async () => {
         const h = harness();
         const ids = Array.from({ length: 11 }, (_, i) => `offer-${i}`);
         h.pass(...ids);
@@ -69,13 +71,67 @@ describe("keeper executor watches", () => {
 
         for (let i = 0; i < 3; i++) h.resolve(i);
         await vi.advanceTimersByTimeAsync(0);
-        h.pass(...ids);
         expect(h.ensure).toHaveBeenCalledTimes(11);
         expect(h.manager.health()).toEqual({ ok: true, detail: "3 active, 8 pending, 0 failed" });
 
         for (let i = 3; i < 11; i++) h.resolve(i);
         await vi.advanceTimersByTimeAsync(0);
         expect(h.manager.health()).toEqual({ ok: true, detail: "11 active, 0 pending, 0 failed" });
+    });
+
+    it("registers expired offers before simultaneously due renewal refreshes", async () => {
+        const h = harness();
+        const vaults = Array.from({ length: 8 }, (_, i) => `vault-${i}`);
+        h.pass(...vaults);
+        for (let i = 0; i < vaults.length; i++) h.resolve(i);
+        await vi.advanceTimersByTimeAsync(300_000);
+
+        for (const id of vaults) h.manager.watch(id, h.derive, h.log);
+        h.manager.watch("expired-offer", h.derive, h.log, true);
+        h.manager.finishPass();
+
+        expect(h.ensureOfferSettlement).toHaveBeenCalledTimes(1);
+        expect(h.ensure).toHaveBeenCalledTimes(15);
+        h.resolve(8);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.ensure).toHaveBeenCalledTimes(16);
+    });
+
+    it("gives a newly expired offer the next free slot even with renewals already queued", async () => {
+        const h = harness();
+        const vaults = Array.from({ length: 120 }, (_, i) => `vault-${i}`);
+        h.pass(...vaults);
+        for (const id of vaults) h.manager.watch(id, h.derive, h.log);
+        h.manager.watch("expired-offer", h.derive, h.log, true);
+        h.manager.finishPass();
+
+        expect(h.ensure).toHaveBeenCalledTimes(8);
+        expect(h.ensureOfferSettlement).not.toHaveBeenCalled();
+        h.resolve(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.ensureOfferSettlement).toHaveBeenCalledTimes(1);
+        expect(h.ensure).toHaveBeenCalledTimes(8);
+        h.resolve(8);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.ensure).toHaveBeenCalledTimes(9);
+    });
+
+    it("drops queued watches absent from a newer pass and preserves the order of the rest", async () => {
+        const h = harness();
+        const vaults = Array.from({ length: 8 }, (_, i) => `vault-${i}`);
+        h.pass(...vaults, "removed", "first", "second");
+        h.pass(...vaults, "second", "first");
+        for (let i = 0; i < vaults.length; i++) h.resolve(i);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(h.ensure).toHaveBeenCalledTimes(10);
+        h.resolve(8);
+        h.resolve(9);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.log.mock.calls.slice(-2)).toEqual([
+            ["executor watch active", { id: "first", delegation: 9 }],
+            ["executor watch active", { id: "second", delegation: 10 }],
+        ]);
     });
 
     it("reports failed watches and retries them after the cooldown", async () => {
@@ -106,6 +162,7 @@ describe("keeper executor watches", () => {
         h.reject(0);
         await vi.advanceTimersByTimeAsync(0);
         expect(h.manager.health()).toEqual({ ok: true, detail: "0 active, 1 pending, 0 failed" });
+        expect(h.log).not.toHaveBeenCalled();
         h.resolve(1);
         await vi.advanceTimersByTimeAsync(0);
         expect(h.manager.health()).toEqual({ ok: true, detail: "1 active, 0 pending, 0 failed" });

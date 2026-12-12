@@ -22,6 +22,7 @@ import { errMsg } from "./format.js";
 import type { Keystore } from "./keystore.js";
 import { addLog, readLog, updateLog, type LogEntry } from "./txlog.js";
 import { reconcileOrder } from "./orderListing.js";
+import { checkManualClaim, missingClaimDetails, pendingClaim } from "./claimRecovery.js";
 import { checkLegs, verifiedTerms } from "./verify.js";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -122,20 +123,21 @@ export async function logged<T extends { txid: string }>(
     record?: (r: T) => Partial<LogEntry>,
 ): Promise<T & { logId: string }> {
     const { listing, ...info } = entry;
+    const reconciledElsewhere = !!listing || !!info.deposit || info.kind === "redeem";
     const logId = addLog(s.script, { ...info, status: "signing" });
     const ctx: Ctx = { ...chain.ctx, beforeSubmit: ({ txid }) => updateLog(s.script, logId, {
         txid, status: "submitting", ...(listing && { post: { ...listing, fundingTxid: txid }, autoList: true }),
     }) };
     try {
         const r = await run(ctx);
-        // Portfolio in another tab may already have reconciled this deposit.
-        if ((!listing && !info.deposit) || readLog(s.script).find(e => e.id === logId)?.status === "submitting") {
+        // Portfolio in another tab may already have confirmed this transaction.
+        if (!reconciledElsewhere || readLog(s.script).find(e => e.id === logId)?.status === "submitting") {
             updateLog(s.script, logId, { txid: r.txid, status: "accepted", error: undefined, ...record?.(r) });
         }
         return { ...r, logId };
     } catch (e) {
         const current = readLog(s.script).find(x => x.id === logId);
-        if (current && ((!listing && !info.deposit) || current.status === "signing" || current.status === "submitting")) {
+        if (current && (!reconciledElsewhere || current.status === "signing" || current.status === "submitting")) {
             updateLog(s.script, logId, { status: current.txid ? "uncertain" : "failed", error: errMsg(e) });
         }
         throw e;
@@ -150,11 +152,17 @@ async function landed(ctx: Ctx, txid: string): Promise<boolean> {
     }
 }
 
-export async function confirmPending(chain: Chain, session: Session): Promise<boolean> {
+export async function confirmPending(chain: Chain, session: Session, config?: ConfigJson): Promise<boolean> {
     const { script } = session;
     let changed = false;
     for (const e of readLog(script)) {
-        if (!e.txid || !["submitting", "accepted", "uncertain", "unregistered"].includes(e.status)) continue;
+        if (!e.txid) continue;
+        if (e.kind === "redeem") {
+            if (config && (missingClaimDetails(e) || pendingClaim(e)) &&
+                await checkManualClaim(chain, config, script, e).catch(() => false)) changed = true;
+            continue;
+        }
+        if (!["submitting", "accepted", "uncertain", "unregistered"].includes(e.status)) continue;
         if (e.kind === "autopay") {
             if (await confirmedDeposit(chain.ctx, e).catch(() => false)) {
                 updateLog(script, e.id, { status: "confirmed", error: undefined });

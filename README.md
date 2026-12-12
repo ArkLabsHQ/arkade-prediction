@@ -50,6 +50,16 @@ For winning shares held directly in the wallet, **Review payout** opens **Your b
 
 Opening a review never signs a decision or spends shares. Choose **Collect** to redeem the shares shown. If either balance changes before signing, refresh your wallet and review the new amount.
 
+## Recover a manual claim
+
+If the browser closes after you choose **Collect**, reopen **Portfolio** in the same browser with the original wallet. **Pending** checks the saved transaction on load and every 20 seconds. Choose **Check now** to retry sooner. The check reads the transaction and its checkpoints without signing or sending a second claim.
+
+If a submission failed before Arkade accepted it, **Manage verification** lets you pause checks and review collection again. Only use this when you know the original claim failed. Pausing cannot cancel a submitted transaction. Choose **Resume checks** in **Activity** to follow the same transaction again.
+
+**Manual claims** shows the shares redeemed, winnings and transaction ID. **Claim verified** means the indexer confirms the shares came from this wallet, the vault released the correct payout and the wallet received it. The winnings exclude sats already held by the wallet. A losing share can have a verified payout of zero.
+
+Portfolio also checks older claims with a saved transaction ID but missing amounts. An unknown amount stays out of the total until verification succeeds. Use **Verify claim** to check an older saved receipt or **Verify again** to refresh a verified one. Keep this browser’s activity data. A recovery phrase alone does not restore the list of manual claims.
+
 ## Sign a result and follow settlement
 
 After trading closes, open your market with its resolver wallet. In **Resolve this market**, choose the winner or a 50/50 split. Review the payout per share, confirm the decision and sign. Changing the outcome or the optional note clears your confirmation. The certificate contains the evidence digest. The note itself stays out of the certificate and the browser’s activity log.
@@ -113,7 +123,9 @@ Run the browser tests with the app up. With at least one listed market, `pnpm te
 
 Run `pnpm test:markets --resolve --manual-claim` to keep the winning share in the wallet. The test follows the creator’s schedule through close, verifies that payout review leaves the share unspent, then collects it and checks the wallet balance and history.
 
-Run `pnpm test:markets --expire-order --split-claim` to let a sell order expire offline. The creator verifies the returned share, signs a 50/50 split and collects both outcomes together. The test checks the resulting balance and both share counts against the indexer.
+Run `pnpm test:markets --resolve --manual-claim --interrupt-claim` to close the buyer after finalization and withhold the reply. The test delays the indexer proof, checks that the original transaction recovers without another submission, then removes the amounts from the saved receipt and verifies that Portfolio restores them.
+
+Run `pnpm test:markets --expire-order --split-claim` to let a sell order expire offline. The creator verifies the returned share, signs a 50/50 split and collects both outcomes together. The test checks the resulting balance and both share counts against the indexer. To test a split independently of automatic expiry, use `pnpm test:markets --cancel-bid --split-claim`.
 
 Run `pnpm test:markets --resume-create --resolve` to close the creator tab after share issuance, before vault finalization and after publication. The test reopens setup from Portfolio, checks for exactly two transaction submissions and one publication, then trades and verifies the offline payout.
 

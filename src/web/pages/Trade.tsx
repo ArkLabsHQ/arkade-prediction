@@ -20,6 +20,8 @@ import { PayoutSetup } from "../PayoutSetup.js";
 import { ORDER_EXPIRIES, orderExpiry } from "../orderExpiry.js";
 import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction, useReviewTarget } from "../ui.js";
 import { usePayoutBoxes } from "../usePayoutBoxes.js";
+import { useLog } from "../txlog.js";
+import { pendingClaim, withClaimLock } from "../claimRecovery.js";
 import { walletClaim } from "../walletClaim.js";
 import { verifiedTerms } from "../verify.js";
 import "../trading.css";
@@ -337,6 +339,7 @@ function Position({ m, chain, session, onChanged }: Live) {
     const no = holdings?.assets.get(t.assets.no) ?? 0n;
     const outcome = m.vault.phase === "resolved" ? m.vault.outcome : null;
     const review = useReviewTarget("payout");
+    const pending = useLog(session.script).some(e => e.marketId === m.id && pendingClaim(e));
     const claim = walletClaim(m, holdings?.assets);
     const payout = claim?.payout ?? 0n;
     const hasShares = yes > 0n || no > 0n;
@@ -347,9 +350,10 @@ function Position({ m, chain, session, onChanged }: Live) {
         step(VERIFYING);
         const terms = await verifiedTerms(chain, config, m);
         step(payout > 0n ? "Collecting your payout" : "Clearing shares");
-        const r = await logged(chain, session, { kind: "redeem", label: `Collect winnings: ${m.question.slice(0, 60)}`, marketId: m.id, outcome: o },
-            (ctx) => redeemAll(ctx, session.party, terms, o, claim),
-            (r) => ({ sats: r.payout.toString(), qty: String(r.yesBurn + r.noBurn) }));
+        const r = await withClaimLock(session.script, m.id, () => logged(chain, session, {
+            kind: "redeem", label: payout ? "Collect winnings" : "Clear losing shares", marketId: m.id, outcome: o,
+            sats: String(payout), qty: String(claim.yes + claim.no),
+        }, ctx => redeemAll(ctx, session.party, terms, o, claim)));
         await refreshHoldings();
         onChanged();
         const count = r.yesBurn + r.noBurn;
@@ -377,7 +381,11 @@ function Position({ m, chain, session, onChanged }: Live) {
             ) : null}
             {history.map(box => <PayoutReceipts key={box.script} box={box} session={session} market={m} onMarket />)}
             {outcome && hasShares && !claim && <p className="notice warn">Check the funded terms before collecting. Your wallet payout is unavailable.</p>}
-            {outcome && claim && (
+            {outcome && pending && !act.busy && !act.done && <div className="notice" role="status">
+                <p>Your wallet recorded a claim for this market. Check the original transaction before collecting again.</p>
+                <Link to="/portfolio?review=pending">Review pending claim</Link>
+            </div>}
+            {outcome && claim && !pending && (
                 <div className="trade-payout">
                     <div><span>Wallet payout</span><strong>{sats(payout)}</strong></div>
                     <p>{outcome === "invalid" ? "Both outcomes pay half the usual payout." : payout > 0n ? `${outcomeName(m, outcome)} was the winning outcome.` : "These shares did not win."}</p>

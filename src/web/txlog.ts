@@ -26,6 +26,7 @@ export interface LogEntry {
     error?: string;
     result?: { network: string; deploymentId: string; binding: string; certificate: CertificateJson };
     post?: PostOfferRequest;
+    redemption?: { yes: string; no: string };
     deposit?: { script: string; assets: { assetId: string; amount: string }[] };
     autoList?: boolean;
     returnOnly?: boolean;

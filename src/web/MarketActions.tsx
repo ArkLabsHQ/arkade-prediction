@@ -3,6 +3,7 @@ import type { MarketJson } from "../shared/api.js";
 import { enc } from "./api.js";
 import type { Holdings, Session } from "./chain.js";
 import { useApp } from "./ctx.js";
+import { pendingClaim } from "./claimRecovery.js";
 import { n, sats, when } from "./format.js";
 import { marketActions, type MarketAction, type SavedResult } from "./portfolioActions.js";
 import { signedResult } from "./resolution.js";
@@ -54,7 +55,9 @@ export function MarketActions({ session, index, holdings, log, now, refresh }: {
         }
         return states;
     }, [config, log]);
-    const actions = marketActions(index.values(), now, keys, signed, holdings?.assets);
+    const pending = useMemo(() => new Set(log.filter(pendingClaim).map(e => e.marketId)), [log]);
+    const actions = marketActions(index.values(), now, keys, signed, holdings?.assets)
+        .filter(a => a.kind !== "payout" || !pending.has(a.market.id));
     const waiting = actions.filter(a => a.kind === "closing" || a.kind === "settling").map(a => a.market.id).join(",");
     useEffect(() => {
         if (!waiting) return;

@@ -126,7 +126,7 @@ export function ActionStatus({ s }: { s: ActionState }) {
     );
 }
 
-export function useReviewTarget(target: "payout" | "result" | "timeline" | "settlement") {
+export function useReviewTarget(target: "payout" | "result" | "timeline" | "settlement" | "pending") {
     const ref = useRef<HTMLElement>(null);
     const requested = new URLSearchParams(useSearch()).get("review") === target;
     useEffect(() => {

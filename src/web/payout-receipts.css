@@ -50,6 +50,13 @@
     animation: payout-receipt-in .2s ease-out;
 }
 
+.manual-receipt { display: grid; gap: var(--s3); overflow-wrap: anywhere; }
+.manual-receipt:has([data-verified="false"]) { border-inline-start-color: var(--line-2); }
+@media (max-width: 500px) {
+    .manual-receipt .payout-receipt-values { grid-template-columns: 1fr; gap: var(--s2); }
+    .manual-receipt .btn { min-height: 44px; }
+}
+
 .payout-receipt-values {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));

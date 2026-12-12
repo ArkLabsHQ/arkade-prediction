@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { CARRIER_SATS } from "../../core/actions.js";
 import { MarketActions } from "../MarketActions.js";
+import { ManualClaims } from "../ManualClaims.js";
+import { pausedClaim, pendingClaim, setClaimPaused } from "../claimRecovery.js";
 import { walletClaim } from "../walletClaim.js";
 import type { CoinJson, MarketJson, OfferJson, TradeJson } from "../../shared/api.js";
 import { api, ApiError, enc, useLive } from "../api.js";
@@ -18,7 +20,7 @@ import { ReturnedOrders } from "../ReturnedOrders.js";
 import { canTradeMarket } from "../marketStatus.js";
 import { btc, errMsg, fromUnix, n, pct, sats, short } from "../format.js";
 import { PENDING, updateLog, useLog, type LogEntry } from "../txlog.js";
-import { ActionStatus, ErrorBox, Link, Loading, Panel, StatusBadge, Time, Txid, useAction, useAsync, useNow } from "../ui.js";
+import { ActionStatus, ErrorBox, Link, Loading, Panel, StatusBadge, Time, Txid, useAction, useAsync, useNow, useReviewTarget } from "../ui.js";
 import { usePayoutBoxes } from "../usePayoutBoxes.js";
 import { verifiedTerms } from "../verify.js";
 import { CancelButton } from "./Trade.js";
@@ -120,6 +122,8 @@ export function useMarketIndex() {
 
 export function ClaimsTable({ index, holdings }: { index: Map<string, MarketJson>; holdings: Holdings }) {
     const now = useNow(1000);
+    const { session } = useApp();
+    const claimsInProgress = new Set(useLog(session?.script).filter(pendingClaim).map(e => e.marketId));
     const byAsset = new Map<string, { m: MarketJson; o: "yes" | "no" }>();
     for (const m of index.values()) {
         if (!m.terms) continue;
@@ -161,7 +165,8 @@ export function ClaimsTable({ index, holdings }: { index: Map<string, MarketJson
                                         <td data-label="Shares" className="num">{n(combined ? claim.yes + claim.no : qty)}</td>
                                         <td data-label="Best bid / share" className="num">{bid ? `${n(bid)} sats (${pct(bid, unit)})` : "—"}</td>
                                         <td data-label="Payout or estimate" className="num">
-                                            {claim ? <Link to={`/markets/${enc(m.id)}?review=payout`}>{claim.payout > 0n ? "Review " + sats(claim.payout) : "0 sats payout"}</Link>
+                                            {claim && claimsInProgress.has(m.id) ? <Link to="/portfolio?review=pending">Claim verification pending</Link>
+                                                : claim ? <Link to={`/markets/${enc(m.id)}?review=payout`}>{claim.payout > 0n ? "Review " + sats(claim.payout) : "0 sats payout"}</Link>
                                                 : m.vault.phase === "resolved" ? "Payout unavailable" : bid ? `Est. ${sats(qty * BigInt(bid))}` : trading ? "No bids" : "Awaiting result"}
                                         </td>
                                         <td data-label="Status"><StatusBadge m={m} /></td>
@@ -225,13 +230,16 @@ function Body({ session }: { session: Session }) {
     useLive(() => server.reload());
     const log = useLog(session.script);
     const [checking, setChecking] = useState(false);
+    const running = useRef<Session | null>(null);
+    const pendingReview = useReviewTarget("pending");
     const [checkError, setCheckError] = useState("");
     const check = useCallback(async (results = false) => {
-        if (!chain) return;
+        if (!chain || running.current === session) return;
+        running.current = session;
         setChecking(true);
         try {
             if (results) await retrySignedResults(chain, session, config);
-            if (await confirmPending(chain, session)) {
+            if (await confirmPending(chain, session, config)) {
                 server.reload();
                 void refreshHoldings();
             }
@@ -239,7 +247,10 @@ function Body({ session }: { session: Session }) {
         } catch (error) {
             setCheckError(errMsg(error));
         } finally {
-            setChecking(false);
+            if (running.current === session) {
+                running.current = null;
+                setChecking(false);
+            }
         }
     }, [chain, session, config, server.reload, refreshHoldings]);
     useEffect(() => {
@@ -249,8 +260,6 @@ function Body({ session }: { session: Session }) {
     }, [check]);
 
     const pending = log.filter(e => PENDING.includes(e.status) && (e.status !== "signed" || signedResult(e, config)));
-    const payouts = log.filter((e) => e.kind === "redeem" && e.status === "confirmed");
-    const paid = payouts.reduce((s, e) => s + BigInt(e.sats ?? "0"), 0n);
     let draft: ReturnType<typeof readDraft> = null;
     let unreadable = false;
     try {
@@ -368,7 +377,7 @@ function Body({ session }: { session: Session }) {
             </section>
             <section id="activity" className="stack account-group" aria-labelledby="activity-title" tabIndex={-1}>
                 <h2 className="account-section-title" id="activity-title">Activity</h2>
-                <Panel title="Pending" actions={<button type="button" className="btn small" disabled={checking || !chain} onClick={() => void check(true)}>{checking ? "Checking…" : "Check now"}</button>}>
+                <Panel title="Pending" focusRef={pendingReview} actions={<button type="button" className="btn small" disabled={checking || !chain} onClick={() => void check(true)}>{checking ? "Checking…" : "Check now"}</button>}>
                     {checkError && <p className="error" role="alert">{checkError}</p>}
                     {pending.length === 0 ? <p className="state">No pending actions in this browser.</p> : (
                         <ul className="plain pending">
@@ -376,20 +385,10 @@ function Body({ session }: { session: Session }) {
                         </ul>
                     )}
                 </Panel>
-                {payouts.length > 0 && (
-                    <Panel title="Manual claims">
-                        <p className="account-paid"><strong>{sats(paid)}</strong> <span className="muted small">confirmed in this browser</span></p>
-                        <ul className="plain account-history-summary">
-                            {payouts.map((e) => (
-                                <li key={e.id}>
-                                    <strong>{sats(e.sats ?? "0")}</strong> · {question(e.marketId)} · <Time t={e.at} /> {e.txid && <Txid txid={e.txid} />}
-                                </li>
-                            ))}
-                        </ul>
-                    </Panel>
-                )}
+                <ManualClaims session={session} log={log} index={index} />
                 <Panel title="Activity (this browser)">
-                    <History draftId={draft?.marketId} log={log.filter((e) => e.status !== "dismissed")} question={question} />
+                    <History draftId={draft?.marketId} log={log.filter(e => e.status !== "dismissed" || pausedClaim(e))} question={question}
+                        resume={e => { if (setClaimPaused(session.script, e, false)) void check(); }} />
                 </Panel>
             </section>
         </>
@@ -488,7 +487,8 @@ function PendingItem({ e, session, question, onListed, checking, draftId }: {
     const act = useAction();
     const listing = e.kind === "post" && !!e.post;
     const deposit = e.kind === "autopay" && !!e.txid;
-    const status = e.returnTxid ? "Checking the return to this wallet" : e.autoList ? "Checking your order"
+    const claim = e.kind === "redeem" && !!e.txid;
+    const status = claim ? "Verifying payout" : e.returnTxid ? "Checking the return to this wallet" : e.autoList ? "Checking your order"
         : listing ? "Order not listed" : STATUS_TEXT[e.status];
     const instruction = e.autoList ? "Portfolio will retry the original listing automatically. No new deposit is needed."
         : e.returnOnly ? "Cancel to return the deposit and any shares to this wallet."
@@ -519,8 +519,15 @@ function PendingItem({ e, session, question, onListed, checking, draftId }: {
             {e.error && !act.error && <p className="muted small">{e.error}</p>}
             {e.returnTxid ? <p className="small">Return transaction <Txid txid={e.returnTxid} /></p> : listing && <p>{instruction}</p>}
             {deposit && <p>Checking that your shares and deposit reached automatic payout. No additional transfer is needed.</p>}
+            {claim && <p>Checking the original claim against the vault and your wallet. Portfolio retries automatically while open.</p>}
             {e.status === "signed" && <p>Delivery retries while this wallet is open. Open the market to review your signed result.</p>}
-            {!e.returnTxid && !deposit && e.status !== "signed" && <div className="row-actions">
+            {claim && e.status !== "accepted" && <details className="payout-withdraw">
+                <summary>Manage verification</summary>
+                <p>Only pause if you know the claim failed. Pausing allows another collection attempt and cannot cancel the original transaction. Resume checks from Activity.</p>
+                <button type="button" className="btn small ghost" disabled={checking || act.busy}
+                    onClick={() => void act.run(async () => { setClaimPaused(session.script, e, true); return null; })}>Pause checks</button>
+            </details>}
+            {!claim && !e.returnTxid && !deposit && e.status !== "signed" && <div className="row-actions">
                 {listing ? <>
                     {!e.returnOnly && <button type="button" className="btn small" disabled={!chain || checking || act.busy} onClick={() => void retry()}>Retry listing</button>}
                     {!e.autoList && <button type="button" className={e.returnOnly ? "btn small primary" : "btn small ghost"} disabled={!chain || checking || act.busy} onClick={() => void cancel()}>Cancel and return deposit</button>}
@@ -531,7 +538,7 @@ function PendingItem({ e, session, question, onListed, checking, draftId }: {
     );
 }
 
-function History({ log, question, draftId }: { draftId?: string; log: LogEntry[]; question: (id: string | null) => string }) {
+function History({ log, question, draftId, resume }: { draftId?: string; log: LogEntry[]; question: (id: string | null) => string; resume(e: LogEntry): void }) {
     if (log.length === 0) return (
         <EmptyState title="No activity in this browser">Bets, listings and manual payouts made here will appear in this history.</EmptyState>
     );
@@ -547,7 +554,9 @@ function History({ log, question, draftId }: { draftId?: string; log: LogEntry[]
                             <td data-label="Market">{e.marketId ? <Link to={draftId === e.marketId ? "/create" : "/markets/" + enc(e.marketId)}>{question(e.marketId)}</Link> : "—"}</td>
                             <td data-label="Shares" className="num">{e.qty ? n(e.qty) : "—"}</td>
                             <td data-label="Sats" className="num">{e.sats ? n(e.sats) : "—"}</td>
-                            <td data-label="Status">{STATUS_TEXT[e.status]}</td>
+                            <td data-label="Status">{pausedClaim(e) ? <>
+                                Checks paused <button type="button" className="btn small" onClick={() => resume(e)}>Resume checks</button>
+                            </> : STATUS_TEXT[e.status]}</td>
                             <td data-label="Tx">{e.txid ? <Txid txid={e.txid} /> : "—"}{e.returnTxid && <div>Return <Txid txid={e.returnTxid} /></div>}</td>
                         </tr>
                     ))}

@@ -109,6 +109,8 @@
     text-transform: none;
 }
 
+.account-group .panel[tabindex="-1"] { scroll-margin-top: inherit; }
+
 .account-group {
     scroll-margin-top: 80px;
     gap: var(--s3);

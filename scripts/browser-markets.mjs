@@ -43,8 +43,10 @@ const expireOrder = process.argv.includes("--expire-order");
 const cancelBid = process.argv.includes("--cancel-bid");
 const enableLater = process.argv.includes("--enable-later");
 const manualClaim = process.argv.includes("--manual-claim");
+const interruptClaim = process.argv.includes("--interrupt-claim");
+assert(!interruptClaim || (withResolution && manualClaim), "--interrupt-claim requires --resolve --manual-claim");
 const splitClaim = process.argv.includes("--split-claim");
-assert(!splitClaim || expireOrder, "--split-claim requires --expire-order");
+assert(!splitClaim || expireOrder || cancelBid, "--split-claim requires --expire-order or --cancel-bid");
 assert(!manualClaim || (withResolution && !enableLater && !expireOrder && !cancelBid),
     "--manual-claim requires --resolve and a buyer who keeps their share in the wallet");
 const resumeCreate = process.argv.includes("--resume-create");
@@ -491,7 +493,7 @@ try {
 
     if (expireOrder || cancelBid) {
         await checkReturn({ close, offer, marketOffers, makerWallet });
-        if (splitClaim) await checkSplitClaim(marketPath, market, makerWallet);
+        if (splitClaim) await checkSplitClaim(marketPath, market, makerWallet, close);
     } else await tradeAndResolve({ close, market, marketPath, marketId, offer, makerWallet, funding, forwarded });
 
     assert.deepEqual(errors, [], "Unhandled page errors");
@@ -575,11 +577,11 @@ async function checkReturn({ close, offer, marketOffers, makerWallet }) {
     }
 }
 
-async function checkSplitClaim(marketPath, market, wallet) {
-    step("Choose a split after the expired order restores both shares");
+async function checkSplitClaim(marketPath, market, wallet, close) {
+    step("Choose a split after trading closes with both shares in the wallet");
     const actions = panel(maker, "Market actions");
     const review = actions.getByRole("link", { name: "Review result", exact: true });
-    await expect(review).toBeVisible({ timeout: 45_000 });
+    await expect(review).toBeVisible({ timeout: Math.max(0, close - Date.now()) + 45_000 });
     await review.click();
     const resolve = panel(maker, "Resolve this market");
     await expect(resolve).toBeFocused();
@@ -595,7 +597,7 @@ async function checkSplitClaim(marketPath, market, wallet) {
     const shares = panel(maker, "Shares in wallet");
     await expect(shares.getByRole("link", { name: question, exact: true })).toHaveCount(1);
     await expect(shares.getByRole("link", { name: "Review " + sats(unit), exact: true })).toHaveCount(1);
-    await captureMarketActions(maker, actions, "split");
+    await capturePanel(maker, actions, "market-actions-split");
     await actions.getByRole("link", { name: "Review payout", exact: true }).click();
     const position = panel(maker, "Your bets");
     await expect(position).toBeFocused();
@@ -612,8 +614,12 @@ async function checkSplitClaim(marketPath, market, wallet) {
     await expect(position).toContainText("Collected " + sats(unit) + " for 2 shares.", { timeout: 45_000 });
     await expect.poll(balance, { timeout: 30_000 }).toEqual([before + unit, 0n, 0n]);
     await nav(maker, "Portfolio").click();
-    await expect(panel(maker, "Manual claims")).toContainText(sats(unit));
+    const claims = panel(maker, "Manual claims");
+    await expect(claims).toContainText(sats(unit), { timeout: 30_000 });
+    await expect(claims.getByRole("status")).toContainText("Claim verified");
+    await expect(claims.getByRole("listitem")).toContainText("1 " + outcome + " · 1 " + other);
     await expect(actions).toHaveCount(0);
+    await capturePanel(maker, claims, "manual-receipt");
 }
 
 async function enablePayout(expectKept) {
@@ -708,18 +714,94 @@ async function setupPayoutLater({ market, marketId, marketPath, buyerWallet }) {
     return enrolled;
 }
 
-async function captureMarketActions(page, actions, state) {
+async function capturePanel(page, target, name) {
     if (!process.env.APM_CAPTURE_DIR) return;
     const viewport = page.viewportSize();
     try {
         for (const width of [320, 1440]) {
             await page.setViewportSize({ width, height: 900 });
-            await actions.scrollIntoViewIfNeeded();
-            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Market actions overflow");
-            await actions.screenshot({ animations: "disabled", path: process.env.APM_CAPTURE_DIR + "/market-actions-" + state + "-" + width + ".png" });
+            await target.scrollIntoViewIfNeeded();
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name + " overflows");
+            await target.screenshot({ animations: "disabled", path: process.env.APM_CAPTURE_DIR + "/" + name + "-" + width + ".png" });
         }
     } finally {
         await page.setViewportSize(viewport);
+    }
+}
+
+async function interruptBuyerClaim(collect, wallet) {
+    const submit = new URL("/v1/tx/submit", arkServer).href;
+    const finalize = new URL("/v1/tx/finalize", arkServer).href;
+    const requests = [];
+    const track = request => {
+        if (request.method() === "POST" && [submit, finalize].includes(request.url())) requests.push(request.url());
+    };
+    buyerContext.on("request", track);
+    try {
+        let captured;
+        await buyer.route(finalize, async route => {
+            if (route.request().method() !== "POST") return route.continue();
+            try {
+                const { arkTxid } = route.request().postDataJSON();
+                assert.match(arkTxid, /^[0-9a-f]{64}$/);
+                const response = await route.fetch({ timeout: 20_000, maxRedirects: 0 });
+                assert(response.ok(), "Claim finalization returned " + response.status());
+                captured = { txid: arkTxid };
+            } catch (error) {
+                captured = { error };
+            }
+        });
+        step("Close the buyer after the claim finalizes but before its reply");
+        await collect.click();
+        await expect.poll(() => !!captured, { timeout: 45_000 }).toBe(true);
+        if (captured.error) throw captured.error;
+        const readClaims = async () => buyer.evaluate(script => JSON.parse(localStorage.getItem("apm.log." + script) ?? "[]")
+            .filter(entry => entry.kind === "redeem").map(({ txid, status, sats, qty }) => ({ txid, status, sats, qty })), wallet.script);
+        const [pending] = await readClaims();
+        assert.equal(pending?.txid, captured.txid);
+        assert.equal(pending.status, "submitting");
+
+        await buyer.close();
+        buyer = observe(await buyerContext.newPage());
+        step("Reopen Portfolio while the indexer proof is delayed");
+        const proofRequest = url => url.origin === arkServer.origin && url.pathname === "/v1/indexer/virtualTxs"
+            && url.search.includes(captured.txid);
+        let refused = 0;
+        await buyer.route(proofRequest, route => {
+            refused++;
+            return route.abort("connectionreset");
+        });
+        await buyer.goto(new URL("/portfolio", base).href);
+        await exactBalance(buyer, wallet.amount - price + unit);
+        await expect.poll(() => refused, { timeout: 30_000 }).toBeGreaterThan(0);
+        const waiting = panel(buyer, "Pending");
+        await expect(waiting).toContainText("Checking the original claim");
+        await expect(panel(buyer, "Manual claims")).toHaveCount(0);
+        await waiting.getByRole("link", { name: question, exact: true }).click();
+        const position = panel(buyer, "Your bets");
+        await expect(position.getByRole("button", { name: /^Collect / })).toHaveCount(0);
+        await position.getByRole("link", { name: "Review pending claim" }).click();
+        await expect(waiting).toBeFocused();
+        await expect(waiting.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
+        await waiting.getByText("Manage verification", { exact: true }).click();
+        await expect(waiting).toContainText("cannot cancel the original transaction");
+        await waiting.getByRole("button", { name: "Pause checks" }).click();
+        await expect(waiting).not.toContainText("Verifying payout");
+        const activity = panel(buyer, "Activity (this browser)");
+        await expect(activity).toContainText("Checks paused");
+        await activity.getByRole("button", { name: "Resume checks" }).click();
+        await expect(waiting).toContainText("Verifying payout");
+        await expect(waiting.getByRole("button", { name: "Check now" })).toBeEnabled();
+        await buyer.unroute(proofRequest);
+        step("Confirm the original claim without another submission");
+        await waiting.getByRole("button", { name: "Check now" }).click();
+        await expect.poll(readClaims, { timeout: 30_000 }).toEqual([
+            { txid: captured.txid, status: "confirmed", sats: String(unit), qty: "1" },
+        ]);
+        assert.deepEqual(requests, [submit, finalize], "Claim recovery sent no duplicate transactions");
+        return captured.txid;
+    } finally {
+        buyerContext.off("request", track);
     }
 }
 
@@ -733,7 +815,7 @@ async function checkManualClaim(marketPath, market, wallet) {
     await expect(actions).toContainText(question);
     await expect(actions).toContainText(sats(unit));
     await expect(actions.getByRole("link", { name: "Review result", exact: true })).toHaveCount(0);
-    await captureMarketActions(buyer, actions, "payout");
+    await capturePanel(buyer, actions, "market-actions-payout");
 
     const indexer = new RestIndexerProvider(arkServer.href);
     const heldShares = async () => {
@@ -752,16 +834,59 @@ async function checkManualClaim(marketPath, market, wallet) {
     await expect(collect).toBeEnabled();
     assert.deepEqual(await heldShares(), shares, "Opening payout review leaves the share in the wallet");
 
-    step("Collect the winnings and verify the manual claim");
-    await collect.click();
-    await expect(position).toContainText("Collected " + sats(unit) + " for 1 share.", { timeout: 45_000 });
-    await nav(buyer, "Portfolio").click();
+    let recoveredTxid;
+    if (interruptClaim) {
+        recoveredTxid = await interruptBuyerClaim(collect, wallet);
+    } else {
+        step("Collect the winnings and verify the manual claim");
+        await collect.click();
+        await expect(position).toContainText("Collected " + sats(unit) + " for 1 share.", { timeout: 45_000 });
+        await nav(buyer, "Portfolio").click();
+    }
     await exactBalance(buyer, wallet.amount - price + unit);
     const claims = panel(buyer, "Manual claims");
-    await expect(claims).toContainText(sats(unit), { timeout: 30_000 });
-    await expect(claims).toContainText(question);
-    await expect(actions.getByRole("link", { name: "Review payout", exact: true })).toHaveCount(0);
+    const receipt = claims.getByRole("listitem").filter({ hasText: question });
+    await expect(receipt.getByText(sats(unit), { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(receipt.getByRole("status")).toContainText("Claim verified");
+    await expect(receipt).toContainText("1 " + outcome);
+    if (recoveredTxid) {
+        await expect(receipt.locator(".mono")).toHaveAttribute("title", recoveredTxid);
+        step("Rebuild a legacy claim missing its amount and quantities");
+        await buyer.evaluate(script => {
+            const key = "apm.log." + script;
+            const log = JSON.parse(localStorage.getItem(key));
+            for (const e of log.filter(row => row.kind === "redeem")) {
+                delete e.sats;
+                delete e.qty;
+                delete e.redemption;
+            }
+            localStorage.setItem(key, JSON.stringify(log));
+        }, wallet.script);
+        await buyer.reload();
+        await expect(receipt.getByRole("status")).toContainText("Claim verified", { timeout: 30_000 });
+        await expect(receipt.getByText(sats(unit), { exact: true })).toBeVisible();
+        await expect(receipt.locator(".mono")).toHaveAttribute("title", recoveredTxid);
+        const [[txid, vout]] = shares;
+        const { vtxos } = await indexer.getVtxos({ outpoints: [{ txid, vout }] });
+        assert(vtxos.some(coin => coin.txid === txid && coin.vout === vout && coin.isSpent && coin.arkTxId === recoveredTxid));
+    }
+    await expect(panel(buyer, "Market actions").getByRole("link", { name: "Review payout", exact: true })).toHaveCount(0);
     assert.deepEqual(await heldShares(), []);
+    step("Keep the last receipt visible while retrying an unavailable proof");
+    const verifiedTxid = await receipt.locator(".mono").getAttribute("title");
+    assert.match(verifiedTxid, /^[0-9a-f]{64}$/);
+    const proof = url => url.origin === arkServer.origin && url.pathname === "/v1/indexer/virtualTxs"
+        && url.search.includes(verifiedTxid);
+    await buyer.route(proof, route => route.abort("connectionreset"));
+    await receipt.getByRole("button", { name: "Verify again", exact: true }).click();
+    await expect(receipt.getByRole("status")).toContainText("Could not verify claim", { timeout: 30_000 });
+    await expect(receipt.getByRole("alert")).toContainText("Showing the last saved receipt");
+    await expect(receipt.getByText(sats(unit), { exact: true })).toBeVisible();
+    await buyer.unroute(proof);
+    await receipt.getByRole("button", { name: "Retry verification", exact: true }).click();
+    await expect(receipt.getByRole("status")).toContainText("Claim verified", { timeout: 30_000 });
+    await expect(receipt.locator(".mono")).toHaveAttribute("title", verifiedTxid);
+    await capturePanel(buyer, claims, "manual-receipt");
 }
 
 async function checkActivePayout(market, buyerWallet) {
@@ -871,7 +996,7 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
         await expect(actions).toContainText(question);
         await expect(actions.getByRole("link", { name: "View schedule", exact: true })).toBeVisible();
         await expect(actions.getByRole("link", { name: "Review result", exact: true })).toHaveCount(0);
-        await captureMarketActions(maker, actions, "scheduled");
+        await capturePanel(maker, actions, "market-actions-scheduled");
         await expect.poll(async () => (await api(`/api${marketPath}`)).status, {
             timeout: Math.max(0, close - Date.now()) + 45_000,
             intervals: [1000, 2500],
@@ -881,7 +1006,7 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
         const review = actions.getByRole("link", { name: "Review result", exact: true });
         await expect(review).toBeVisible();
         await expect(actions.getByRole("link", { name: "View schedule", exact: true })).toHaveCount(0);
-        await captureMarketActions(maker, actions, "result");
+        await capturePanel(maker, actions, "market-actions-result");
         await review.click();
         await expect(maker).toHaveURL(new URL(marketPath + "?review=result", base).href);
         const resolve = panel(maker, "Resolve this market");
