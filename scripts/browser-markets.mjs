@@ -24,7 +24,8 @@ assert(config.devFaucet && config.autoClaim, "Enable the public regtest faucet a
 const arkServer = new URL(config.arkServerUrl);
 assert(local.has(arkServer.hostname), "The Arkade operator must also be on loopback");
 const unit = Number(config.unitSats);
-const price = Math.max(330, Math.floor(unit / 2));
+const carrier = 330;
+const price = Math.max(carrier, Math.floor(unit / 2));
 assert(Number.isSafeInteger(unit) && price < unit, "Winning shares must cover a minimum-size order");
 const sats = (value) => `${value.toLocaleString("en-US")} sats`;
 const outcome = "Aurora";
@@ -41,6 +42,11 @@ const returnUnlisted = process.argv.includes("--return-unlisted");
 const expireOrder = process.argv.includes("--expire-order");
 const cancelBid = process.argv.includes("--cancel-bid");
 const enableLater = process.argv.includes("--enable-later");
+const manualClaim = process.argv.includes("--manual-claim");
+const splitClaim = process.argv.includes("--split-claim");
+assert(!splitClaim || expireOrder, "--split-claim requires --expire-order");
+assert(!manualClaim || (withResolution && !enableLater && !expireOrder && !cancelBid),
+    "--manual-claim requires --resolve and a buyer who keeps their share in the wallet");
 const resumeCreate = process.argv.includes("--resume-create");
 assert([interruptListing, lostListingReply, returnUnlisted, expireOrder, cancelBid, enableLater].filter(Boolean).length <= 1, "Choose one order journey");
 assert(!withResolution || !(expireOrder || cancelBid), "A returned order has no buyer payout to resolve");
@@ -483,8 +489,10 @@ try {
     assert.equal(offer.terms.priceSats, String(price));
     assert.equal(offer.terms.expiresAtUnix, market.terms.closeAtUnix, "Default orders expire at market close");
 
-    if (expireOrder || cancelBid) await checkReturn({ close, offer, marketOffers, makerWallet });
-    else await tradeAndResolve({ close, market, marketPath, marketId, offer, makerWallet, funding, forwarded });
+    if (expireOrder || cancelBid) {
+        await checkReturn({ close, offer, marketOffers, makerWallet });
+        if (splitClaim) await checkSplitClaim(marketPath, market, makerWallet);
+    } else await tradeAndResolve({ close, market, marketPath, marketId, offer, makerWallet, funding, forwarded });
 
     assert.deepEqual(errors, [], "Unhandled page errors");
     console.log(`Market browser journey passed (${marketId})`);
@@ -565,6 +573,47 @@ async function checkReturn({ close, offer, marketOffers, makerWallet }) {
             await returned.screenshot({ path: process.env.APM_CAPTURE_DIR + (cancelBid ? "/returned-bid-" : "/returned-order-") + width + ".png" });
         }
     }
+}
+
+async function checkSplitClaim(marketPath, market, wallet) {
+    step("Choose a split after the expired order restores both shares");
+    const actions = panel(maker, "Market actions");
+    const review = actions.getByRole("link", { name: "Review result", exact: true });
+    await expect(review).toBeVisible({ timeout: 45_000 });
+    await review.click();
+    const resolve = panel(maker, "Resolve this market");
+    await expect(resolve).toBeFocused();
+    await resolve.getByRole("radio", { name: "Invalid · 50/50 split", exact: true }).check();
+    await resolve.getByRole("checkbox", { name: /this cannot be undone/ }).check();
+    await resolve.getByRole("button", { name: /^Sign and resolve: invalid/ }).click();
+    await expect.poll(async () => (await api("/api" + marketPath)).vault.outcome, { timeout: 60_000 }).toBe("invalid");
+
+    step("Review both outcomes as one wallet payout");
+    await nav(maker, "Portfolio").click();
+    await expect(actions).toContainText("1 " + outcome + " and 1 " + other);
+    await expect(actions).toContainText(sats(unit));
+    const shares = panel(maker, "Shares in wallet");
+    await expect(shares.getByRole("link", { name: question, exact: true })).toHaveCount(1);
+    await expect(shares.getByRole("link", { name: "Review " + sats(unit), exact: true })).toHaveCount(1);
+    await captureMarketActions(maker, actions, "split");
+    await actions.getByRole("link", { name: "Review payout", exact: true }).click();
+    const position = panel(maker, "Your bets");
+    await expect(position).toBeFocused();
+    await expect(position).toContainText("Collecting redeems both outcomes together in one transaction.");
+    const indexer = new RestIndexerProvider(arkServer.href);
+    const balance = async () => {
+        const { vtxos } = await indexer.getVtxos({ scripts: [wallet.script], spendableOnly: true });
+        const held = id => vtxos.flatMap(v => v.assets ?? []).reduce((n, a) => n + (a.assetId === id ? a.amount : 0n), 0n);
+        return [vtxos.reduce((sum, v) => sum + v.value, 0), held(market.terms.assets.yes), held(market.terms.assets.no)];
+    };
+    const [before, yes, no] = await balance();
+    assert.deepEqual([yes, no], [1n, 1n]);
+    await position.getByRole("button", { name: "Collect " + sats(unit) + " winnings", exact: true }).click();
+    await expect(position).toContainText("Collected " + sats(unit) + " for 2 shares.", { timeout: 45_000 });
+    await expect.poll(balance, { timeout: 30_000 }).toEqual([before + unit, 0n, 0n]);
+    await nav(maker, "Portfolio").click();
+    await expect(panel(maker, "Manual claims")).toContainText(sats(unit));
+    await expect(actions).toHaveCount(0);
 }
 
 async function enablePayout(expectKept) {
@@ -659,41 +708,63 @@ async function setupPayoutLater({ market, marketId, marketPath, buyerWallet }) {
     return enrolled;
 }
 
-async function tradeAndResolve({ close, market, marketPath, marketId, offer, makerWallet, funding, forwarded }) {
-    step("Find the market and fund an independent buyer on mobile");
-    await buyer.goto(new URL("/markets", base).href);
-    await buyer.getByRole("searchbox", { name: "Search", exact: true }).fill(label);
-    const bookmark = buyer.getByRole("button", { name: "Save market " + question, exact: true });
-    await bookmark.click();
-    await expect(bookmark).toHaveAttribute("aria-pressed", "true");
-    await buyer.getByRole("button", { name: "Saved markets", exact: true }).click();
-    const filtered = buyer.url();
-    const card = buyer.getByRole("link", { name: question, exact: true });
-    await card.click();
-    await expect(buyer.getByRole("main")).toBeFocused();
-    await buyer.goBack();
-    await expect(buyer).toHaveURL(filtered);
-    await expect(buyer.getByRole("searchbox", { name: "Search", exact: true })).toHaveValue(label);
-    await card.click();
-    const buyerWallet = await makeWallet(buyer, marketPath);
-    await expect(bookmark).toHaveAttribute("aria-pressed", "true");
-    assert.notEqual(buyerWallet.address, makerWallet.address);
+async function captureMarketActions(page, actions, state) {
+    if (!process.env.APM_CAPTURE_DIR) return;
+    const viewport = page.viewportSize();
+    try {
+        for (const width of [320, 1440]) {
+            await page.setViewportSize({ width, height: 900 });
+            await actions.scrollIntoViewIfNeeded();
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Market actions overflow");
+            await actions.screenshot({ animations: "disabled", path: process.env.APM_CAPTURE_DIR + "/market-actions-" + state + "-" + width + ".png" });
+        }
+    } finally {
+        await page.setViewportSize(viewport);
+    }
+}
 
-    step(enableLater ? "Buy the share without automatic payout" : "Buy the share and verify automatic payout in Portfolio");
-    await buyer.getByRole("radiogroup", { name: "Outcome", exact: true }).getByRole("radio", { name: outcome }).check();
-    await buyer.getByRole("checkbox", { name: /Get paid automatically/ }).setChecked(!enableLater);
-    const bet = buyer.getByRole("button", { name: new RegExp(`^Bet on ${outcome}: 1 share[s]? for`) });
-    await expect(bet).toContainText(sats(price));
-    await bet.click();
-    await expect(buyer.getByText(/^Bet placed: 1 Aurora share/i)).toBeVisible({ timeout: 45_000 });
-    await expect(buyer.getByText(enableLater ? "Your shares are in this wallet." : "Payout and deposit return to this wallet after settlement.", {
-        exact: true,
-    })).toBeVisible();
-    const { offers } = await api(`/api${marketPath}/offers`);
-    assert.equal(offers.find(row => row.id === offer.id)?.status, "filled");
+async function checkManualClaim(marketPath, market, wallet) {
+    step("Review an unclaimed payout from the buyer's Portfolio");
+    buyer = observe(await buyerContext.newPage());
+    const portfolio = new URL("/portfolio", base).href;
+    await buyer.goto(portfolio);
+    await exactBalance(buyer, wallet.amount - price - carrier);
+    const actions = panel(buyer, "Market actions");
+    await expect(actions).toContainText(question);
+    await expect(actions).toContainText(sats(unit));
+    await expect(actions.getByRole("link", { name: "Review result", exact: true })).toHaveCount(0);
+    await captureMarketActions(buyer, actions, "payout");
+
+    const indexer = new RestIndexerProvider(arkServer.href);
+    const heldShares = async () => {
+        const { vtxos } = await indexer.getVtxos({ scripts: [wallet.script], spendableOnly: true });
+        return vtxos.flatMap(coin => (coin.assets ?? []).filter(asset => asset.assetId === market.terms.assets.yes)
+            .map(asset => [coin.txid, coin.vout, asset.amount]));
+    };
+    const shares = await heldShares();
+    assert.equal(shares.length, 1);
+    assert.equal(shares[0][2], 1n);
+    await actions.getByRole("link", { name: "Review payout", exact: true }).click();
+    await expect(buyer).toHaveURL(new URL(marketPath + "?review=payout", base).href);
+    const position = panel(buyer, "Your bets");
+    await expect(position).toBeFocused();
+    const collect = position.getByRole("button", { name: "Collect " + sats(unit) + " winnings", exact: true });
+    await expect(collect).toBeEnabled();
+    assert.deepEqual(await heldShares(), shares, "Opening payout review leaves the share in the wallet");
+
+    step("Collect the winnings and verify the manual claim");
+    await collect.click();
+    await expect(position).toContainText("Collected " + sats(unit) + " for 1 share.", { timeout: 45_000 });
     await nav(buyer, "Portfolio").click();
-    await buyer.getByRole("heading", { name: "Portfolio", exact: true }).waitFor();
-    const withdrawn = enableLater ? await setupPayoutLater({ market, marketId, marketPath, buyerWallet }) : undefined;
+    await exactBalance(buyer, wallet.amount - price + unit);
+    const claims = panel(buyer, "Manual claims");
+    await expect(claims).toContainText(sats(unit), { timeout: 30_000 });
+    await expect(claims).toContainText(question);
+    await expect(actions.getByRole("link", { name: "Review payout", exact: true })).toHaveCount(0);
+    assert.deepEqual(await heldShares(), []);
+}
+
+async function checkActivePayout(market, buyerWallet) {
     const automatic = panel(buyer, "Automatic payouts");
     const row = automatic.getByRole("row").filter({ has: buyer.getByRole("link", { name: question, exact: true }) });
     await expect(row).toContainText(`1 ${outcome}, 0 ${other}`, { timeout: 30_000 });
@@ -719,13 +790,62 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
     }
     assert(await buyer.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Horizontal overflow on mobile Portfolio");
     const { boxes } = await api(`/api/boxes?ownerScript=${buyerWallet.script}`);
-    const box = boxes.find(row => row.marketId === marketId);
+    const box = boxes.find(row => row.marketId === market.id);
     assert(box && box.status === "watching");
     assert.equal(box.coins.length, 1);
     const [ticket] = box.coins;
     assert.deepEqual(ticket.assets, [{ assetId: market.terms.assets.yes, amount: "1" }]);
     const deposit = Number(ticket.valueSats);
     await exactBalance(buyer, buyerWallet.amount - price - deposit);
+    return { box, deposit };
+}
+
+async function tradeAndResolve({ close, market, marketPath, marketId, offer, makerWallet, funding, forwarded }) {
+    step("Find the market and fund an independent buyer on mobile");
+    await buyer.goto(new URL("/markets", base).href);
+    await buyer.getByRole("searchbox", { name: "Search", exact: true }).fill(label);
+    const bookmark = buyer.getByRole("button", { name: "Save market " + question, exact: true });
+    await bookmark.click();
+    await expect(bookmark).toHaveAttribute("aria-pressed", "true");
+    await buyer.getByRole("button", { name: "Saved markets", exact: true }).click();
+    const filtered = buyer.url();
+    const card = buyer.getByRole("link", { name: question, exact: true });
+    await card.click();
+    await expect(buyer.getByRole("main")).toBeFocused();
+    await buyer.goBack();
+    await expect(buyer).toHaveURL(filtered);
+    await expect(buyer.getByRole("searchbox", { name: "Search", exact: true })).toHaveValue(label);
+    await card.click();
+    const buyerWallet = await makeWallet(buyer, marketPath);
+    await expect(bookmark).toHaveAttribute("aria-pressed", "true");
+    assert.notEqual(buyerWallet.address, makerWallet.address);
+
+    const keepShare = enableLater || manualClaim;
+    step(keepShare ? "Buy the share without automatic payout" : "Buy the share and verify automatic payout in Portfolio");
+    await buyer.getByRole("radiogroup", { name: "Outcome", exact: true }).getByRole("radio", { name: outcome }).check();
+    await buyer.getByRole("checkbox", { name: /Get paid automatically/ }).setChecked(!keepShare);
+    const bet = buyer.getByRole("button", { name: new RegExp(`^Bet on ${outcome}: 1 share[s]? for`) });
+    await expect(bet).toContainText(sats(price));
+    await bet.click();
+    await expect(buyer.getByText(/^Bet placed: 1 Aurora share/i)).toBeVisible({ timeout: 45_000 });
+    await expect(buyer.getByText(keepShare ? "Your shares are in this wallet." : "Payout and deposit return to this wallet after settlement.", {
+        exact: true,
+    })).toBeVisible();
+    const { offers } = await api(`/api${marketPath}/offers`);
+    assert.equal(offers.find(row => row.id === offer.id)?.status, "filled");
+    await nav(buyer, "Portfolio").click();
+    await buyer.getByRole("heading", { name: "Portfolio", exact: true }).waitFor();
+    const withdrawn = enableLater ? await setupPayoutLater({ market, marketId, marketPath, buyerWallet }) : undefined;
+    let automaticPayout;
+    if (manualClaim) {
+        const { boxes } = await api("/api/boxes?ownerScript=" + buyerWallet.script);
+        assert.equal(boxes.find(row => row.marketId === marketId)?.coins.length ?? 0, 0);
+        await exactBalance(buyer, buyerWallet.amount - price - carrier);
+        await expect(panel(buyer, "Shares in wallet")).toContainText(question);
+        await expect(panel(buyer, "Market actions").getByRole("link", { name: "Review payout", exact: true })).toHaveCount(0);
+    } else {
+        automaticPayout = await checkActivePayout(market, buyerWallet);
+    }
 
     step("Verify the filled order in the maker's Portfolio");
     await nav(maker, "Portfolio").click();
@@ -745,16 +865,29 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
             await expect(panel(maker, "Automatic payouts").getByRole("row").last()).toContainText(
                 "0 " + outcome + ", 1 " + other, { timeout: 30_000 });
         }
-        step("Wait for the scheduled close with the buyer offline");
+        step("Watch the market schedule in the maker's Portfolio while the buyer is offline");
         await buyer.close();
-        await makerMatch.getByRole("link", { name: question, exact: true }).click();
+        const actions = panel(maker, "Market actions");
+        await expect(actions).toContainText(question);
+        await expect(actions.getByRole("link", { name: "View schedule", exact: true })).toBeVisible();
+        await expect(actions.getByRole("link", { name: "Review result", exact: true })).toHaveCount(0);
+        await captureMarketActions(maker, actions, "scheduled");
         await expect.poll(async () => (await api(`/api${marketPath}`)).status, {
             timeout: Math.max(0, close - Date.now()) + 45_000,
             intervals: [1000, 2500],
         }).toBe("closed");
 
-        step("Resolve with the creator's oracle");
+        step("Open the result review from Portfolio after the market closes");
+        const review = actions.getByRole("link", { name: "Review result", exact: true });
+        await expect(review).toBeVisible();
+        await expect(actions.getByRole("link", { name: "View schedule", exact: true })).toHaveCount(0);
+        await captureMarketActions(maker, actions, "result");
+        await review.click();
+        await expect(maker).toHaveURL(new URL(marketPath + "?review=result", base).href);
         const resolve = panel(maker, "Resolve this market");
+        await expect(resolve).toBeFocused();
+        await expect(resolve.locator('input[type="radio"]:checked')).toHaveCount(0);
+        step("Resolve with the creator's oracle");
         await resolve.getByRole("radio", { name: `${outcome} wins`, exact: true }).check();
         await resolve.getByLabel(/^Note/).fill("Aurora finished ahead of Boreal.");
         await resolve.getByRole("checkbox", { name: /this cannot be undone/ }).check();
@@ -780,7 +913,13 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
         }
         await expect.poll(async () => (await api(`/api${marketPath}`)).vault.outcome, { timeout: 60_000 }).toBe("yes");
 
+        if (manualClaim) {
+            await checkManualClaim(marketPath, market, buyerWallet);
+            return;
+        }
+
         step("Check the offline payout and reopen the buyer's Portfolio");
+        const { box, deposit } = automaticPayout;
         const indexer = new RestIndexerProvider(arkServer.href);
         let payment;
         await expect.poll(async () => {

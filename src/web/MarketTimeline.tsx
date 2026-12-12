@@ -2,6 +2,7 @@ import { useId } from "react";
 import type { MarketJson } from "../shared/api.js";
 import { n, rel, when } from "./format.js";
 import { canTradeMarket, marketPayout, marketTimelineState } from "./marketStatus.js";
+import { useReviewTarget } from "./ui.js";
 import "./timeline.css";
 
 const STEPS = [
@@ -24,6 +25,7 @@ export function TimelineSteps({ labels, active, kind }: { labels: string[]; acti
 
 export function MarketTimeline({ market, now, demoTicket }: { market: MarketJson; now: number; demoTicket?: boolean }) {
     const labelId = useId();
+    const review = useReviewTarget("timeline");
     const state = marketTimelineState(market, now);
     const active = STEPS.findIndex(([id]) => id === state.step);
     const clocks: Array<[string, number]> = [["Scheduled close", Date.parse(market.closeAt)]];
@@ -37,7 +39,7 @@ export function MarketTimeline({ market, now, demoTicket }: { market: MarketJson
     if (fallbackAt > 0) clocks.push(["Split-payout fallback", fallbackAt]);
     const close = Date.parse(market.closeAt);
     return (
-        <section className="market-timeline" aria-labelledby={labelId}>
+        <section className="market-timeline" ref={review} tabIndex={review ? -1 : undefined} aria-labelledby={labelId}>
             <div className="market-timeline-head">
                 <h2 id={labelId}>Market timeline</h2>
                 {canTradeMarket(market, now) && Number.isFinite(close) && (

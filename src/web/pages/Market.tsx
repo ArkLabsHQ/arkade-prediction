@@ -9,7 +9,7 @@ import { fillable } from "../fills.js";
 import { MarketPayout, MarketTimeline } from "../MarketTimeline.js";
 import { canTradeMarket } from "../marketStatus.js";
 import { fromUnix, isReplay, n, pct, providerName, refPct, safeHref, sats, sectionFor, unavailableReason, when } from "../format.js";
-import { ErrorBox, Link, Loading, Panel, Time, Txid, navigate, outcomeName, useAsync, useNow, useSearch } from "../ui.js";
+import { ErrorBox, Link, Loading, Panel, Time, Txid, navigate, outcomeName, useAsync, useNow, useReviewTarget, useSearch } from "../ui.js";
 import { ProofPanel, isProofTracked } from "./Proofs.js";
 import { TradePanels, type TradeChoice } from "./Trade.js";
 
@@ -281,8 +281,9 @@ function Trades({ m, trades, unit, now }: { m: MarketJson; trades: TradeJson[]; 
 }
 
 function Oracle({ m }: { m: MarketJson }) {
+    const review = useReviewTarget("settlement");
     return (
-        <Panel title="Who decides the result">
+        <Panel focusRef={review} title="Who decides the result">
             <dl className="kv">
                 <dt>Policy</dt><dd>{POLICY[m.oracle.policy]}{m.oracle.label ? ` (${m.oracle.label})` : ""}</dd>
                 <dt>Keys</dt><dd className="mono break">{m.oracle.keys.join("\n") || "—"}</dd>

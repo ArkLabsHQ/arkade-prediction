@@ -8,7 +8,7 @@ import { useApp } from "./ctx.js";
 import { sats, short, when } from "./format.js";
 import { oracleKeyFor, resolveAsOracle, retryResult, signedResult } from "./resolution.js";
 import { useLog } from "./txlog.js";
-import { ActionStatus, Panel, Txid, outcomeName, useAction } from "./ui.js";
+import { ActionStatus, Panel, Txid, outcomeName, useAction, useReviewTarget } from "./ui.js";
 import "./resolve.css";
 
 interface Props {
@@ -26,6 +26,7 @@ export function Resolve({ m, chain, session, onChanged, now, unsettled }: Props)
     const [note, setNote] = useState("");
     const [sure, setSure] = useState(false);
     const act = useAction();
+    const review = useReviewTarget("result");
     const log = useLog(session.script);
     const signer = oracleKeyFor(session, m)?.key;
     const saved = log.find(e => e.marketId === m.id && signedResult(e, config));
@@ -44,14 +45,14 @@ export function Resolve({ m, chain, session, onChanged, now, unsettled }: Props)
     if (!signer) return null;
     if (saved || serverCopy) {
         if (!certificate || !matches) return (
-            <Panel title="Check your result" className="resolve">
+            <Panel focusRef={review} title="Check your result" className="resolve">
                 <p className="notice warn" role="alert">The signature does not match this market. Keep the saved wallet data and check the published certificate.</p>
             </Panel>
         );
         const delivered = saved?.status === "delivered" || serverCopy?.signature === certificate.signature;
         const settled = m.vault.phase === "resolved" && m.vault.outcome === certificate.outcome;
         const conflict = (m.vault.outcome && m.vault.outcome !== certificate.outcome) ||
-            (serverCopy && serverCopy.signature !== certificate.signature);
+            (recorded && recorded.outcome !== certificate.outcome) || (serverCopy && serverCopy.signature !== certificate.signature);
         const txid = log.find(e => e.kind === "resolve" && e.marketId === m.id && e.outcome === certificate.outcome &&
             e.status === "confirmed" && e.txid)?.txid;
         const resend = () => act.run(async step => {
@@ -61,7 +62,7 @@ export function Resolve({ m, chain, session, onChanged, now, unsettled }: Props)
             return null;
         });
         return (
-            <Panel title="Your signed result" className="resolve signed-result">
+            <Panel focusRef={review} title="Your signed result" className="resolve signed-result">
                 <h3>{certificate.outcome === "invalid" ? "50/50 split" : outcomeName(m, certificate.outcome) + " wins"}</h3>
                 <ol className="result-progress" aria-label="Result status">
                     {([[true, "Signed"], [delivered, "Delivered"], [settled, "Settled"]] as const).map(([done, label]) => (
@@ -100,7 +101,7 @@ export function Resolve({ m, chain, session, onChanged, now, unsettled }: Props)
     });
     const unit = BigInt(terms.unitSats);
     return (
-        <Panel title="Resolve this market" className="resolve">
+        <Panel focusRef={review} title="Resolve this market" className="resolve">
             <p className="muted small">This wallet holds the resolver key. Your signed decision is public and determines the payout.</p>
             {early && <p className="notice warn">Signing opens after trading closes on {when(m.closeAt)}.</p>}
             <fieldset className="result-choices" disabled={act.busy}>

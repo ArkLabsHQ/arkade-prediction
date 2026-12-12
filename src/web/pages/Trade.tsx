@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode, type Ref } from "react";
 import { CARRIER_SATS, mergeSets, mintSets, redeemAll } from "../../core/actions.js";
 import { MIN_BET_SATS, minFillFor, offerTooSmall, type Side } from "../../core/offers.js";
-import { BINARY_VECTORS, redemptionPayout, type BinaryOutcome } from "../../core/payout.js";
+import type { BinaryOutcome } from "../../core/payout.js";
 import type { MarketJson, OfferJson, Outcome } from "../../shared/api.js";
 import { api, enc, refreshOffers } from "../api.js";
 import {
@@ -18,8 +18,9 @@ import { payoutProjection } from "../payoutProjection.js";
 import { Resolve } from "../Resolve.js";
 import { PayoutSetup } from "../PayoutSetup.js";
 import { ORDER_EXPIRIES, orderExpiry } from "../orderExpiry.js";
-import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction } from "../ui.js";
+import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction, useReviewTarget } from "../ui.js";
 import { usePayoutBoxes } from "../usePayoutBoxes.js";
+import { walletClaim } from "../walletClaim.js";
 import { verifiedTerms } from "../verify.js";
 import "../trading.css";
 
@@ -335,27 +336,31 @@ function Position({ m, chain, session, onChanged }: Live) {
     const yes = holdings?.assets.get(t.assets.yes) ?? 0n;
     const no = holdings?.assets.get(t.assets.no) ?? 0n;
     const outcome = m.vault.phase === "resolved" ? m.vault.outcome : null;
-    const payout = outcome ? redemptionPayout([yes, no], BINARY_VECTORS[outcome], BigInt(t.unitSats)) : 0n;
+    const review = useReviewTarget("payout");
+    const claim = walletClaim(m, holdings?.assets);
+    const payout = claim?.payout ?? 0n;
     const hasShares = yes > 0n || no > 0n;
     const hasBox = coins.length > 0;
     const history = outcome && !boxes.error ? boxes.data ?? [] : [];
     const redeem = (o: BinaryOutcome) => act.run(async (step) => {
+        if (!claim || claim.outcome !== o) throw new Error("Refresh the market and check your shares.");
         step(VERIFYING);
         const terms = await verifiedTerms(chain, config, m);
         step(payout > 0n ? "Collecting your payout" : "Clearing shares");
         const r = await logged(chain, session, { kind: "redeem", label: `Collect winnings: ${m.question.slice(0, 60)}`, marketId: m.id, outcome: o },
-            (ctx) => redeemAll(ctx, session.party, terms, o),
+            (ctx) => redeemAll(ctx, session.party, terms, o, claim),
             (r) => ({ sats: r.payout.toString(), qty: String(r.yesBurn + r.noBurn) }));
-        void refreshHoldings();
+        await refreshHoldings();
         onChanged();
-        return <>Collected {sats(r.payout)} for {n(r.yesBurn + r.noBurn)} shares. <details><summary>Transaction receipt</summary><Txid txid={r.txid} /></details></>;
+        const count = r.yesBurn + r.noBurn;
+        return <>Collected {sats(r.payout)} for {n(count)} {count === 1n ? "share" : "shares"}. <details><summary>Transaction receipt</summary><Txid txid={r.txid} /></details></>;
     });
     return (
-        <Panel title="Your bets" className="trade-surface trade-position">
+        <Panel focusRef={review} title="Your bets" className="trade-surface trade-position">
             {holdingsError ? <ErrorBox error={holdingsError} onRetry={() => void refreshHoldings()} /> : !holdings ? <Loading what="wallet balance" /> : hasShares ? (
                 <dl className="trade-holdings" aria-label="Shares in your wallet">
                     {outcomeOptions(m).map(([v, label]) => (
-                        <div key={v} className={`trade-${v}`}><dt>{label}</dt><dd>{n(v === "yes" ? yes : no)} <span>shares in wallet</span></dd></div>
+                        <div key={v} className={`trade-${v}`}><dt>{label}</dt><dd>{n(v === "yes" ? yes : no)} <span>{(v === "yes" ? yes : no) === 1n ? "share" : "shares"} in wallet</span></dd></div>
                     ))}
                 </dl>
             ) : !hasBox && !history.length && !boxes.loading && !boxes.error ? <p className="trade-caption">No shares held in this wallet for this market.</p> : null}
@@ -371,10 +376,12 @@ function Position({ m, chain, session, onChanged }: Live) {
                 </div>
             ) : null}
             {history.map(box => <PayoutReceipts key={box.script} box={box} session={session} market={m} onMarket />)}
-            {outcome && hasShares && (
+            {outcome && hasShares && !claim && <p className="notice warn">Check the funded terms before collecting. Your wallet payout is unavailable.</p>}
+            {outcome && claim && (
                 <div className="trade-payout">
                     <div><span>Wallet payout</span><strong>{sats(payout)}</strong></div>
                     <p>{outcome === "invalid" ? "Both outcomes pay half the usual payout." : payout > 0n ? `${outcomeName(m, outcome)} was the winning outcome.` : "These shares did not win."}</p>
+                    {yes > 0n && no > 0n && <p>Collecting redeems both outcomes together in one transaction.</p>}
                     <button type="button" className={`btn wide ${payout > 0n ? "trade-action" : "ghost"}`}
                         disabled={act.busy || !!holdingsError} onClick={() => void redeem(outcome)}>
                         {payout > 0n ? `Collect ${sats(payout)} winnings` : "Clear losing shares (pays 0 sats)"}

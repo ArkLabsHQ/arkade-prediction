@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { CARRIER_SATS } from "../../core/actions.js";
-import { BINARY_VECTORS, redemptionPayout } from "../../core/payout.js";
+import { MarketActions } from "../MarketActions.js";
+import { walletClaim } from "../walletClaim.js";
 import type { CoinJson, MarketJson, OfferJson, TradeJson } from "../../shared/api.js";
-import { api, enc, useLive } from "../api.js";
+import { api, ApiError, enc, useLive } from "../api.js";
 import { canEnablePayout, confirmPending, logged, payoutReview, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
 import { retrySignedResults, signedResult } from "../resolution.js";
 import { readDraft } from "../creation.js";
@@ -90,19 +91,31 @@ export function useMarketIndex() {
                 if (!cursor) break;
             }
             setIndex(all);
-            setError(null);
+            setError(cursor ? new Error("Only the first 2,000 listed markets are shown.") : null);
         } catch (e) {
             setError(e);
         }
     }, []);
     useEffect(() => void load(), [load]);
+    const refresh = useCallback((id: string) => {
+        api<MarketJson>(`/api/markets/${enc(id)}`).then((m) => {
+            if (m.id === id) setIndex(prev => prev && new Map(prev).set(id, m));
+        }, error => {
+            if (error instanceof ApiError && error.status === 404 && error.code === "market") {
+                setIndex(prev => {
+                    if (!prev?.has(id)) return prev;
+                    const next = new Map(prev);
+                    next.delete(id);
+                    return next;
+                });
+            }
+        });
+    }, []);
     useLive((change) => {
         if (change === "all") return void load();
-        for (const id of change) {
-            api<MarketJson>(`/api/markets/${enc(id)}`).then((m) => setIndex((prev) => prev && new Map(prev).set(m.id, m)), () => undefined);
-        }
+        for (const id of change) refresh(id);
     });
-    return { index, error, reload: load };
+    return { index, error, reload: load, refresh };
 }
 
 export function ClaimsTable({ index, holdings }: { index: Map<string, MarketJson>; holdings: Holdings }) {
@@ -138,17 +151,18 @@ export function ClaimsTable({ index, holdings }: { index: Map<string, MarketJson
                                 const trading = canTradeMarket(m, now);
                                 const bid = trading ? m.book[o].bid : null;
                                 const unit = m.terms!.unitSats;
-                                const won = m.vault.phase === "resolved" && m.vault.outcome
-                                    ? redemptionPayout(o === "yes" ? [qty, 0n] : [0n, qty], BINARY_VECTORS[m.vault.outcome], BigInt(unit)) : null;
+                                const claim = walletClaim(m, holdings.assets);
+                                const combined = claim && claim.yes > 0n && claim.no > 0n;
+                                if (combined && o === "no") return null;
                                 return (
                                     <tr key={`${m.id}:${o}`}>
                                         <td data-label="Market"><Link to={`/markets/${enc(m.id)}`}>{m.question}</Link></td>
-                                        <td data-label="Outcome">{m.outcomes[o === "yes" ? 0 : 1]}</td>
-                                        <td data-label="Shares" className="num">{n(qty)}</td>
+                                        <td data-label="Outcome">{combined ? <>{n(claim.yes)} {m.outcomes[0]} · {n(claim.no)} {m.outcomes[1]}</> : m.outcomes[o === "yes" ? 0 : 1]}</td>
+                                        <td data-label="Shares" className="num">{n(combined ? claim.yes + claim.no : qty)}</td>
                                         <td data-label="Best bid / share" className="num">{bid ? `${n(bid)} sats (${pct(bid, unit)})` : "—"}</td>
                                         <td data-label="Payout or estimate" className="num">
-                                            {won !== null ? (won > 0n ? <Link to={`/markets/${enc(m.id)}`}>Collect {sats(won)}</Link> : "0 sats payout")
-                                                : bid ? `Est. ${sats(qty * BigInt(bid))}` : trading ? "No bids" : "Awaiting result"}
+                                            {claim ? <Link to={`/markets/${enc(m.id)}?review=payout`}>{claim.payout > 0n ? "Review " + sats(claim.payout) : "0 sats payout"}</Link>
+                                                : m.vault.phase === "resolved" ? "Payout unavailable" : bid ? `Est. ${sats(qty * BigInt(bid))}` : trading ? "No bids" : "Awaiting result"}
                                         </td>
                                         <td data-label="Status"><StatusBadge m={m} /></td>
                                     </tr>
@@ -206,7 +220,7 @@ const STATUS_TEXT: Record<LogEntry["status"], string> = {
 function Body({ session }: { session: Session }) {
     const { config, chain, holdings, holdingsError, refreshHoldings } = useApp();
     const now = useNow(1000);
-    const { index, error: indexError, reload: reloadIndex } = useMarketIndex();
+    const { index, error: indexError, reload: reloadIndex, refresh } = useMarketIndex();
     const server = useAsync(() => api<{ offers: OfferJson[]; trades: TradeJson[] }>(`/api/portfolio?script=${session.script}`), [session.script]);
     useLive(() => server.reload());
     const log = useLog(session.script);
@@ -265,6 +279,12 @@ function Body({ session }: { session: Session }) {
                     </div>
                 </Panel>
             )}
+            {!!indexError && index && <div className="account-choice notice warn" role="status">
+                <p>Some markets may be missing or out of date. {errMsg(indexError)}</p>
+                <button type="button" className="btn small" onClick={() => void reloadIndex()}>Refresh markets</button>
+            </div>}
+            {index && <MarketActions key={session.script} session={session} index={index} now={now} log={log}
+                holdings={holdingsError ? undefined : holdings ?? undefined} refresh={refresh} />}
             <nav className="account-jumps" aria-label="Portfolio sections">
                 <a href="#positions">Positions</a>
                 <a href="#orders">Orders</a>

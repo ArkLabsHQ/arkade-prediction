@@ -1,0 +1,38 @@
+.account-portfolio .market-actions .panel-body { padding: 0; gap: 0; }
+.market-actions-list { list-style: none; margin: 0; padding: 0; }
+.market-actions-list li {
+    --tone: var(--purple-hi);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--s3);
+    padding: var(--s4) clamp(14px, 2.4vw, 24px);
+    background: linear-gradient(100deg, color-mix(in srgb, var(--tone) 6%, transparent), transparent 60%);
+    overflow-wrap: anywhere;
+    animation: trade-appear .24s ease-out both;
+}
+.market-actions-list li + li { border-top: 1px solid var(--line); }
+.market-actions-list li[data-kind=result], .market-actions-list li[data-kind=delivery], .market-actions-list li[data-kind=conflict] { --tone: var(--warn); }
+.market-actions-list li[data-kind=payout] { --tone: var(--bid); }
+.market-action-label {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s2);
+    align-items: center;
+    color: var(--tone);
+    font: 600 11px/1.35 var(--font-mono);
+    text-transform: uppercase;
+    letter-spacing: .07em;
+}
+.market-action-label span { width: 8px; height: 8px; background: currentColor; transform: rotate(45deg); }
+.market-action-label strong { font: 700 16px/1.2 var(--font-ui); text-transform: none; letter-spacing: -.02em; }
+.market-actions-list h3 { font-size: 17px; margin: 6px 0 3px; line-height: 1.24; }
+.market-actions-list p { color: var(--fg-2); font-size: 13px; font-variant-numeric: tabular-nums; }
+.market-actions .panel-body > button { margin: 0 var(--s4) var(--s3); }
+@media (max-width: 580px) {
+    .market-actions-list li { grid-template-columns: minmax(0, 1fr); }
+    .market-actions-list .btn { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .market-actions-list li { animation: none; }
+}

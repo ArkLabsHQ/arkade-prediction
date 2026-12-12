@@ -126,9 +126,26 @@ export function ActionStatus({ s }: { s: ActionState }) {
     );
 }
 
-export function Panel(props: { title: ReactNode; children: ReactNode; actions?: ReactNode; className?: string }) {
+export function useReviewTarget(target: "payout" | "result" | "timeline" | "settlement") {
+    const ref = useRef<HTMLElement>(null);
+    const requested = new URLSearchParams(useSearch()).get("review") === target;
+    useEffect(() => {
+        if (!requested) return;
+        const frame = requestAnimationFrame(() => {
+            const disclosure = ref.current?.closest("details");
+            if (disclosure) disclosure.open = true;
+            ref.current?.focus({ preventScroll: true });
+            ref.current?.scrollIntoView({ block: "start" });
+        });
+        return () => cancelAnimationFrame(frame);
+    }, [requested]);
+    return requested ? ref : undefined;
+}
+
+export function Panel(props: { title: ReactNode; children: ReactNode; actions?: ReactNode; className?: string; focusRef?: React.Ref<HTMLElement> }) {
     return (
-        <section className={`panel ${props.className ?? ""}`}>
+        <section className={`panel ${props.className ?? ""}`} ref={props.focusRef}
+            tabIndex={props.focusRef ? -1 : undefined} aria-label={props.focusRef && typeof props.title === "string" ? props.title : undefined}>
             <header>
                 <h2>{props.title}</h2>
                 {props.actions}

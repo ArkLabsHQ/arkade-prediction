@@ -351,7 +351,9 @@ export async function timeoutMarket(ctx: Ctx, terms: VaultTerms) {
 }
 
 /** Burns every YES/NO the party holds against the resolved vault and pays them out. */
-export async function redeemAll(ctx: Ctx, party: Party, terms: VaultTerms, outcome: BinaryOutcome) {
+export async function redeemAll(
+    ctx: Ctx, party: Party, terms: VaultTerms, outcome: BinaryOutcome, expected?: { yes: bigint; no: bigint },
+) {
     const { resolved } = marketContracts(ctx.ark, terms);
     const contract = resolved[outcome];
     const coin = await contractCoin(ctx, contract, terms.assets.ctrl);
@@ -360,6 +362,9 @@ export async function redeemAll(ctx: Ctx, party: Party, terms: VaultTerms, outco
     const inputs: InputSpec[] = coins.map((c) => ({ kind: "wallet", coin: c }));
     const yesBurn = coins.reduce((s, c) => s + amountOf(c.assets, terms.assets.yes), 0n);
     const noBurn = coins.reduce((s, c) => s + amountOf(c.assets, terms.assets.no), 0n);
+    if (expected && (expected.yes !== yesBurn || expected.no !== noBurn)) {
+        throw new Error("Your shares changed. Refresh your wallet and review the payout again.");
+    }
     if (yesBurn + noBurn === 0n) throw new Error("no claims to redeem");
     const payout = redemptionPayout([yesBurn, noBurn], BINARY_VECTORS[outcome], terms.unitSats);
     const value = inputs.reduce((s, i) => s + BigInt(i.coin.value), 0n);

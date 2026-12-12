@@ -9,6 +9,8 @@
 .market-detail .mcols { grid-template-columns: minmax(0, 1fr) clamp(340px, 35%, 406px); }
 .market-detail .mside { position: static; scroll-margin-top: 110px; }
 .market-detail .mside:focus { outline: none; }
+.market-detail :is(.panel, .market-timeline)[tabindex="-1"] { scroll-margin-block-start: 125px; }
+.market-detail :is(.panel, .market-timeline)[tabindex="-1"]:focus-visible { outline: 2px solid var(--purple-hi); outline-offset: -3px; }
 .market-detail .market-jump { display: none; }
 .market-detail .market-timeline, .market-detail .market-payout {
     border: 1px solid var(--trade-border);
