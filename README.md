@@ -50,9 +50,11 @@ To sell before close, choose **Withdraw to cash out** in Portfolio. It returns t
 
 ## Check an automatic payout
 
-Open [Portfolio](http://127.0.0.1:41900/portfolio) with the wallet that bought the shares. Under **Automatic payouts**, choose **Verify payouts** for a resolved market. Each receipt separates winnings from the deposit returned to your wallet. A losing share can still show a deposit return.
+Open [Portfolio](http://127.0.0.1:41900/portfolio) with the wallet that holds the shares, or open **Your bets** on the market page. The automatic payout timeline shows the maximum wallet return before the result and the expected amount once the vault records the result. Both figures include the refundable deposit. After trading closes, **Manage payout** lets you withdraw any shares still awaiting payment if you prefer to collect manually.
 
-The browser checks the wallet’s payout address, the transaction that spent each deposit and the amount paid against the resolved vault. It uses the registered market and indexed history, so it can recover receipts without the local trade log. Batch renewals and withdrawals do not count as payouts. If a proof is missing, retry verification after the indexer catches up.
+Receipts are checked automatically as they scroll into view. **Paid** appears only after verification, once there are no outstanding shares in that payout contract or missing proofs. Each receipt separates winnings from the deposit returned to your wallet. A losing share can still return its deposit.
+
+The browser checks the wallet’s payout address, the transaction that spent each deposit and the amount paid against the resolved vault. It uses the registered market and indexed history, so it can recover receipts without the local trade log. Batch renewals and withdrawals do not count as payouts. If a proof is missing, choose **Retry verification** after the indexer catches up. **Verify again** repeats the check without signing or sending a transaction.
 
 ## What runs unattended
 
@@ -81,7 +83,7 @@ pnpm regtest:down
 
 Run the browser tests with the app up. With at least one listed market, `pnpm test:saved` checks bookmarks, search, separate browser profiles, storage failures and updates between tabs without funding a wallet.
 
-`pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, saves the market before wallet setup, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer, then reopen Portfolio and check its receipt without the local activity log. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
+`pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, saves the market before wallet setup, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer, then reopen Portfolio and check its automatic receipt without the local activity log. The test also interrupts the market page’s proof request and checks that retrying restores the same verified payment. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
 
 Run `pnpm test:markets --enable-later --resolve` to buy without automatic payout, enable it in Portfolio, withdraw, then enable it again on the market page. The browser test checks the offline winner’s payout and the losing seller’s deposit return. Omit `--resolve` for a faster check through the second deposit.
 

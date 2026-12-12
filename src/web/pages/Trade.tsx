@@ -2,7 +2,7 @@ import { useRef, useState, type ReactNode, type Ref } from "react";
 import { CARRIER_SATS, mergeSets, mintSets, redeemAll } from "../../core/actions.js";
 import { MIN_BET_SATS, minFillFor, offerTooSmall, type Side } from "../../core/offers.js";
 import { BINARY_VECTORS, redemptionPayout, type BinaryOutcome } from "../../core/payout.js";
-import type { BoxJson, CertificateJson, MarketJson, OfferJson, Outcome } from "../../shared/api.js";
+import type { CertificateJson, MarketJson, OfferJson, Outcome } from "../../shared/api.js";
 import { api, enc, refreshOffers } from "../api.js";
 import {
     canEnablePayout, cancelFresh, ensureBox, fillWithRetry, logged, oracleKeyFor, postOrder, resolveAsOracle, sendCertificate, type Chain, type Session,
@@ -12,9 +12,13 @@ import { fillable, planFill, type Plan } from "../fills.js";
 import { WalletGate } from "../Flow.js";
 import { count, fromUnix, n, pct, sats, short, when } from "../format.js";
 import { canTradeMarket } from "../marketStatus.js";
+import { PayoutProgress } from "../PayoutProgress.js";
+import { PayoutReceipts } from "../PayoutReceipts.js";
+import { payoutProjection } from "../payoutProjection.js";
 import { PayoutSetup } from "../PayoutSetup.js";
 import { ORDER_EXPIRIES, orderExpiry } from "../orderExpiry.js";
-import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction, useAsync } from "../ui.js";
+import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction } from "../ui.js";
+import { usePayoutBoxes } from "../usePayoutBoxes.js";
 import { verifiedTerms } from "../verify.js";
 import "../trading.css";
 
@@ -320,23 +324,20 @@ function Preview({ plan, side, unit, label, deposit }: { plan: Plan; side: Side;
     );
 }
 
-export const boxShares = (boxes: BoxJson[], assetId: string) =>
-    boxes.flatMap((b) => b.coins).flatMap((c) => c.assets).filter((a) => a.assetId === assetId).reduce((s, a) => s + BigInt(a.amount), 0n);
-
 function Position({ m, chain, session, onChanged }: Live) {
     const { config, holdings, holdingsError, refreshHoldings } = useApp();
     const act = useAction();
     const t = m.terms!;
-    const boxes = useAsync(() => api<{ boxes: BoxJson[] }>(`/api/boxes?ownerScript=${session.script}`).then((r) => r.boxes.filter((b) => b.marketId === m.id)), [session.script, m]);
-    const boxYes = boxShares(boxes.data ?? [], t.assets.yes);
-    const boxNo = boxShares(boxes.data ?? [], t.assets.no);
+    const boxes = usePayoutBoxes(session, { market: m });
+    const coins = boxes.data?.flatMap(b => b.coins) ?? [];
+    const estimate = payoutProjection(m, coins);
     const yes = holdings?.assets.get(t.assets.yes) ?? 0n;
     const no = holdings?.assets.get(t.assets.no) ?? 0n;
     const outcome = m.vault.phase === "resolved" ? m.vault.outcome : null;
     const payout = outcome ? redemptionPayout([yes, no], BINARY_VECTORS[outcome], BigInt(t.unitSats)) : 0n;
     const hasShares = yes > 0n || no > 0n;
-    const hasBox = boxYes > 0n || boxNo > 0n;
-    const claimed = !boxes.error && boxes.data?.some((box) => box.status === "claimed");
+    const hasBox = coins.length > 0;
+    const history = outcome && !boxes.error ? boxes.data ?? [] : [];
     const redeem = (o: BinaryOutcome) => act.run(async (step) => {
         step(VERIFYING);
         const terms = await verifiedTerms(chain, config, m);
@@ -356,15 +357,19 @@ function Position({ m, chain, session, onChanged }: Live) {
                         <div key={v} className={`trade-${v}`}><dt>{label}</dt><dd>{n(v === "yes" ? yes : no)} <span>shares in wallet</span></dd></div>
                     ))}
                 </dl>
-            ) : !hasBox && !claimed && !boxes.loading && !boxes.error ? <p className="trade-caption">No shares held in this wallet for this market.</p> : null}
+            ) : !hasBox && !history.length && !boxes.loading && !boxes.error ? <p className="trade-caption">No shares held in this wallet for this market.</p> : null}
             <PayoutSetup market={m} onChange={boxes.reload} />
             {!!boxes.error ? <ErrorBox error={boxes.error} onRetry={boxes.reload} /> : hasBox ? (
                 <div className="trade-automatic">
                     <div className="trade-state"><span className="trade-state-dot" aria-hidden="true" /><strong>{outcome ? "Automatic payout pending" : "Automatic payout on"}</strong></div>
-                    <p>{[boxYes > 0n ? `${n(boxYes)} ${m.outcomes[0]}` : null, boxNo > 0n ? `${n(boxNo)} ${m.outcomes[1]}` : null].filter(Boolean).join(" and ")} held for settlement.</p>
-                    <Link to="/portfolio">{outcome ? "View payout status in Portfolio" : "Manage or withdraw shares in Portfolio"}</Link>
+                    {estimate ? <>
+                        <p>{[estimate.yes > 0n ? n(estimate.yes) + " " + m.outcomes[0] : null, estimate.no > 0n ? n(estimate.no) + " " + m.outcomes[1] : null].filter(Boolean).join(" and ")} held for settlement.</p>
+                        <PayoutProgress estimate={estimate} />
+                    </> : <p>Payout details unavailable</p>}
+                    <Link to="/portfolio">{outcome ? "Manage payout in Portfolio" : "Manage or withdraw shares in Portfolio"}</Link>
                 </div>
-            ) : claimed && <div className="trade-automatic"><strong>Automatic payout reported</strong><Link to="/portfolio">Verify payout in Portfolio</Link></div>}
+            ) : null}
+            {history.map(box => <PayoutReceipts key={box.script} box={box} session={session} market={m} onMarket />)}
             {outcome && hasShares && (
                 <div className="trade-payout">
                     <div><span>Wallet payout</span><strong>{sats(payout)}</strong></div>

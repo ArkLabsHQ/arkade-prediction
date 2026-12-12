@@ -488,6 +488,25 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
     const row = automatic.getByRole("row").filter({ has: buyer.getByRole("link", { name: question, exact: true }) });
     await expect(row).toContainText(`1 ${outcome}, 0 ${other}`, { timeout: 30_000 });
     await expect(row).toContainText(/waiting for result/i);
+    await expect(row.getByRole("button", { name: "Withdraw to cash out", exact: true })).toBeVisible();
+    const progress = row.locator(".payout-progress");
+    await expect(progress.locator('[aria-current="step"]')).toHaveText("Result");
+    await expect(progress).toContainText(sats(330));
+    await expect(progress).toContainText(sats(unit + 330));
+    await expect(buyer.getByText("No shares in this wallet", { exact: true })).toHaveCount(0);
+    await expect(buyer.getByText(/0 sats\s+confirmed manual claims/i)).toHaveCount(0);
+    if (process.env.APM_CAPTURE_DIR) {
+        try {
+            for (const width of [320, 1440]) {
+                await buyer.setViewportSize({ width, height: 900 });
+                await row.scrollIntoViewIfNeeded();
+                assert(await buyer.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Active payout overflow");
+                await row.screenshot({ path: process.env.APM_CAPTURE_DIR + "/payout-active-" + width + ".png" });
+            }
+        } finally {
+            await buyer.setViewportSize({ width: 390, height: 844 });
+        }
+    }
     assert(await buyer.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Horizontal overflow on mobile Portfolio");
     const { boxes } = await api(`/api/boxes?ownerScript=${buyerWallet.script}`);
     const box = boxes.find(row => row.marketId === marketId);
@@ -560,14 +579,22 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
         await buyer.reload();
         const history = panel(buyer, "Automatic payouts").locator(".payout-receipts")
             .filter({ has: buyer.getByRole("link", { name: question, exact: true }) });
-        await history.getByRole("button", { name: "Verify payouts", exact: true }).click();
+        await history.scrollIntoViewIfNeeded();
         await expect(history.getByRole("status")).toHaveText("1 payout verified", { timeout: 30_000 });
+        await expect(history.locator('.payout-progress [aria-current="step"]')).toHaveText("Paid");
         const receipt = history.locator(".payout-receipt");
         await expect(receipt).toHaveCount(1);
         await expect(receipt.locator("dd")).toHaveText([
             sats(unit + deposit), sats(unit), sats(deposit), "1 " + outcome, /.+/,
         ]);
         await expect(receipt.locator(".mono")).toHaveAttribute("title", payment);
+        const proofRequest = url => url.origin === arkServer.origin && url.pathname === "/v1/indexer/virtualTxs"
+            && url.search.includes(payment);
+        await Promise.all([
+            buyer.waitForRequest(request => proofRequest(new URL(request.url()))),
+            history.getByRole("button", { name: "Verify again", exact: true }).click(),
+        ]);
+        await expect(history.getByRole("status")).toHaveText("1 payout verified", { timeout: 30_000 });
         if (enableLater) {
             step("Verify the losing share returned only its deposit");
             await nav(maker, "Portfolio").click();
@@ -575,8 +602,9 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
             await expect.poll(async () => (await api("/api/boxes?ownerScript=" + makerWallet.script)).boxes
                 .find(b => b.marketId === marketId)?.coins.length, { timeout: 60_000 }).toBe(0);
             await maker.reload();
-            await seller.getByRole("button", { name: "Verify payouts", exact: true }).click();
+            await seller.locator(".payout-receipts").scrollIntoViewIfNeeded();
             await expect(seller.getByRole("status")).toHaveText("1 payout verified", { timeout: 30_000 });
+            await expect(seller.locator('.payout-progress [aria-current="step"]')).toHaveText("Paid");
             await expect(seller.locator(".payout-receipt dd")).toHaveText([sats(330), sats(0), sats(330), "1 " + other, /.+/]);
         }
         for (const width of [320, 1440]) {
@@ -585,5 +613,29 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
             assert(await buyer.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Payout receipt overflow");
             if (process.env.APM_CAPTURE_DIR) await history.screenshot({ path: process.env.APM_CAPTURE_DIR + "/payout-" + width + ".png" });
         }
+
+        step("Open the resolved market and recover verification after the indexer is briefly unavailable");
+        await buyer.setViewportSize({ width: 390, height: 844 });
+        let refused = 0;
+        await buyer.route(proofRequest, route => {
+            refused++;
+            return route.abort("connectionreset");
+        });
+        await history.getByRole("link", { name: question, exact: true }).click();
+        await expect(buyer).toHaveURL(new URL(marketPath, base).href);
+        const position = panel(buyer, "Your bets");
+        const marketReceipt = position.locator(".payout-receipts");
+        await marketReceipt.scrollIntoViewIfNeeded();
+        const retry = marketReceipt.getByRole("button", { name: "Retry verification", exact: true });
+        await expect(retry).toBeVisible({ timeout: 30_000 });
+        assert(refused > 0, "The indexer proof request was interrupted");
+        await expect(marketReceipt.getByRole("status")).toContainText(/could not verify|proof is unavailable/i);
+        await expect(position.locator('.payout-progress [aria-current="step"]').filter({ hasText: /^Paid$/ })).toHaveCount(0);
+        await expect(marketReceipt.locator(".payout-receipt")).toHaveCount(0);
+        await buyer.unroute(proofRequest);
+        await retry.click();
+        await expect(marketReceipt.getByRole("status")).toHaveText("1 payout verified", { timeout: 30_000 });
+        await expect(marketReceipt.locator('.payout-progress [aria-current="step"]')).toHaveText("Paid");
+        await expect(marketReceipt.locator(".payout-receipt .mono")).toHaveAttribute("title", payment);
     }
 }

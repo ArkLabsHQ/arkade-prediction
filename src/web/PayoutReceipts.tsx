@@ -1,10 +1,11 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import type { BoxJson, MarketJson } from "../shared/api.js";
 import { enc } from "./api.js";
 import type { Session } from "./chain.js";
 import { useApp } from "./ctx.js";
 import { n, sats } from "./format.js";
-import { verifyPayouts } from "./payoutHistory.js";
+import { PayoutProgress } from "./PayoutProgress.js";
+import { payoutProofKey, schedulePayoutCheck, verifyPayouts } from "./payoutHistory.js";
 import { Link, Txid } from "./ui.js";
 import "./payout-receipts.css";
 
@@ -20,52 +21,77 @@ function receiptStatus(result: Result | undefined, checking: boolean, failed: bo
     return count + (count === 1 ? " payout verified" : " payouts verified");
 }
 
-export function PayoutReceipts({ box, session, market }: { box: BoxJson; session: Session; market: MarketJson }) {
+type Props = { box: BoxJson; session: Session; market: MarketJson; onMarket?: boolean };
+
+export function PayoutReceipts(props: Props) {
+    return <History key={payoutProofKey(props.session, props.market, props.box)} {...props} />;
+}
+
+function History({ box, session, market, onMarket }: Props) {
     const { chain, config } = useApp();
     const marketLink = useId();
     const status = useId();
-    const inProgress = useRef(false);
-    const [checking, setChecking] = useState(false);
-    const [result, setResult] = useState<Result>();
-    const [failed, setFailed] = useState(false);
+    const root = useRef<HTMLDivElement>(null);
+    const [request, setRequest] = useState(0);
+    const [proof, setProof] = useState<{ request: number; result?: Result; failed?: boolean }>();
 
-    const verify = async () => {
-        if (!chain || inProgress.current) return;
-        inProgress.current = true;
-        setChecking(true);
-        setFailed(false);
-        try {
-            setResult(await verifyPayouts(chain, config, session, market, box));
-        } catch {
-            setFailed(true);
-        } finally {
-            inProgress.current = false;
-            setChecking(false);
-        }
-    };
+    useEffect(() => {
+        const node = root.current;
+        if (!node || request) return;
+        const start = () => setRequest(n => n || 1);
+        if (!globalThis.IntersectionObserver) return start();
+        const observer = new IntersectionObserver(entries => {
+            if (entries.some(e => e.isIntersecting)) start();
+        }, { rootMargin: "160px" });
+        observer.observe(node);
+        return () => observer.disconnect();
+    }, [request]);
 
+    const check = useEffectEvent(() => verifyPayouts(chain!, config, session, market, box));
+    useEffect(() => {
+        if (!chain || !request) return;
+        let current = true;
+        void schedulePayoutCheck(async () => {
+            if (!current) return;
+            try {
+                const result = await check();
+                if (current) setProof({ request, result });
+            } catch {
+                if (current) setProof({ request, failed: true });
+            }
+        });
+        return () => { current = false; };
+    }, [chain, request]);
+
+    const checking = !!chain && request > 0 && proof?.request !== request;
+    const result = proof?.request === request ? proof.result : undefined;
+    const failed = !!proof?.failed && proof.request === request;
     const receipts = result?.receipts ?? [];
     const incomplete = result?.incomplete ?? 0;
     const verified = receipts.length > 0 && !checking && !failed;
     const retry = failed || (result !== undefined && (receipts.length === 0 || incomplete > 0));
+    if (box.coins.length && !receipts.length && !failed && !incomplete) {
+        return <div ref={root} className="payout-awaiting" />;
+    }
     const action = checking ? "Verifying…" : retry ? "Retry verification" : result ? "Verify again" : "Verify payouts";
 
     return (
-        <div className="payout-receipts">
+        <div className="payout-receipts" ref={root}>
             <div className="payout-receipts-head">
                 <div>
                     <div className="payout-market-name" id={marketLink}>
-                        <Link to={"/markets/" + enc(market.id)}>{market.question}</Link>
+                        {onMarket ? "Automatic payout" : <Link to={"/markets/" + enc(market.id)}>{market.question}</Link>}
                     </div>
                     <p className="payout-receipts-status" data-verified={verified} id={status} role="status">
                         {receiptStatus(result, checking, failed, !!chain)}
                     </p>
                 </div>
                 <button className="btn small" type="button" aria-disabled={checking || !chain} aria-describedby={marketLink + " " + status}
-                    onClick={() => void verify()}>
+                    onClick={() => { if (!checking && chain) setRequest(n => n + 1); }}>
                     {action}
                 </button>
             </div>
+            {!box.coins.length && <PayoutProgress paid={verified && incomplete === 0} />}
             {incomplete > 0 && receipts.length > 0 && (
                 <p className="payout-receipts-unavailable">
                     Proof unavailable for {n(incomplete)} {incomplete === 1 ? "additional receipt" : "additional receipts"}.

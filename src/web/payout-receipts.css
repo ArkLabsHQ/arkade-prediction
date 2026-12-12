@@ -91,3 +91,58 @@
 @media (prefers-reduced-motion: reduce) {
     .payout-receipt { animation: none; }
 }
+
+.payout-progress {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+    font-variant-numeric: tabular-nums;
+}
+.payout-progress .market-stage-dot, .payout-progress .market-stage-dot::before, .payout-progress .payout-stages > li::after {
+    transition: background-color .22s ease-out, border-color .22s ease-out;
+}
+.payout-progress[data-paid="true"] { --stage-color: var(--bid); }
+.payout-progress .payout-stages {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+    max-width: 320px;
+    width: 100%;
+}
+.payout-stages > li { font-size: 12px; gap: 5px; }
+.payout-forecast { display: grid; gap: 2px; color: var(--fg-2); font-size: 13px; }
+.payout-forecast strong { font-size: 16px; color: var(--fg); }
+.payout-forecast p:last-child { font-size: 12px; }
+.payout-forecast p:first-child { color: var(--fg); font-weight: 580; }
+.payout-active td { overflow-wrap: anywhere; }
+.payout-active td:first-child a { font-size: 15px; font-weight: 650; }
+.account-portfolio .payout-active td:last-child { text-align: right; }
+.payout-active td:last-child .action-status:empty { display: none; }
+.payout-withdraw { text-align: left; }
+.payout-withdraw summary { cursor: pointer; color: var(--purple-hi); font-weight: 600; padding-block: 8px; }
+.payout-withdraw p { color: var(--fg-2); margin: 0 0 var(--s2); }
+.trade-position .payout-receipts { container-type: inline-size; }
+@container (max-width: 360px) {
+    .payout-receipts-head { grid-template-columns: minmax(0, 1fr); }
+    .payout-receipts-head .btn { justify-self: start; }
+}
+@media (min-width: 761px) {
+    table.payout-active { table-layout: fixed; }
+    table.payout-active th:nth-child(1) { width: 27%; }
+    table.payout-active th:nth-child(2) { width: 17%; }
+    table.payout-active th:last-child { width: 186px; }
+    table.payout-active td { padding-block: 16px; }
+}
+@media (max-width: 760px) {
+    table.data.payout-active td { grid-column: 1 / -1; }
+    .payout-active .payout-progress { padding-block: 6px; }
+    .payout-active td:last-child .btn { width: 100%; }
+}
+
+@media (min-width: 1160px) {
+    table.payout-active .payout-forecast { grid-template-columns: max-content auto; align-items: baseline; gap: 2px 18px; }
+    table.payout-active .payout-forecast p:last-child { grid-column: 2; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .payout-progress .market-stage-dot, .payout-progress .market-stage-dot::before, .payout-progress .payout-stages > li::after {
+        transition: none;
+    }
+}

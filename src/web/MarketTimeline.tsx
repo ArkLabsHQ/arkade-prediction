@@ -8,6 +8,20 @@ const STEPS = [
     ["listed", "Listed"], ["trading", "Trading"], ["result", "Result"], ["payouts", "Payouts"],
 ] as const;
 
+export function TimelineSteps({ labels, active, kind }: { labels: string[]; active: number; kind: "market" | "payout" }) {
+    return (
+        <ol className={"timeline-steps " + kind + "-stages"} aria-label={kind === "market" ? "Market stages" : "Automatic payout progress"}>
+            {labels.map((label, i) => (
+                <li key={i} data-stage={i < active ? "done" : i === active ? "current" : "pending"} aria-current={i === active ? "step" : undefined}>
+                    <span className="market-stage-dot" aria-hidden="true" />
+                    {i < active && <span className="sr-only">Completed. </span>}
+                    <span>{label}</span>
+                </li>
+            ))}
+        </ol>
+    );
+}
+
 export function MarketTimeline({ market, now, demoTicket }: { market: MarketJson; now: number; demoTicket?: boolean }) {
     const labelId = useId();
     const state = marketTimelineState(market, now);
@@ -30,15 +44,7 @@ export function MarketTimeline({ market, now, demoTicket }: { market: MarketJson
                     <time className="market-countdown" dateTime={market.closeAt}>Closes {rel(market.closeAt, now)}</time>
                 )}
             </div>
-            <ol className="market-stages">
-                {STEPS.map(([id, label], i) => (
-                    <li key={id} data-stage={i < active ? "done" : i === active ? "current" : "pending"} aria-current={i === active ? "step" : undefined}>
-                        <span className="market-stage-dot" aria-hidden="true" />
-                        {i < active && <span className="sr-only">Completed. </span>}
-                        <span>{label}</span>
-                    </li>
-                ))}
-            </ol>
+            <TimelineSteps labels={STEPS.map(([, label]) => label)} active={active} kind="market" />
             <div className="market-stage-note" role="status">
                 <div key={state.title} className="market-stage-copy">
                     <p className="market-stage-title">{state.title}</p>

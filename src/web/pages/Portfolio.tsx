@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { CARRIER_SATS } from "../../core/actions.js";
 import { BINARY_VECTORS, redemptionPayout } from "../../core/payout.js";
-import type { BoxJson, CoinJson, MarketJson, OfferJson, TradeJson } from "../../shared/api.js";
+import type { CoinJson, MarketJson, OfferJson, TradeJson } from "../../shared/api.js";
 import { api, enc, useLive } from "../api.js";
 import { canEnablePayout, confirmPending, logged, payoutReview, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
 import { useApp } from "../ctx.js";
 import { PageTitle, WalletGate } from "../Flow.js";
 import { reconcileOrder, returnUnlistedOrder } from "../orderListing.js";
 import { PayoutSetup } from "../PayoutSetup.js";
+import { PayoutProgress } from "../PayoutProgress.js";
+import { payoutProjection } from "../payoutProjection.js";
 import { PayoutReceipts } from "../PayoutReceipts.js";
 import { ReturnedOrders } from "../ReturnedOrders.js";
 import { canTradeMarket } from "../marketStatus.js";
 import { btc, errMsg, fromUnix, n, pct, sats, short } from "../format.js";
 import { PENDING, updateLog, useLog, type LogEntry } from "../txlog.js";
 import { ActionStatus, ErrorBox, Link, Loading, Panel, StatusBadge, Time, Txid, useAction, useAsync, useNow } from "../ui.js";
+import { usePayoutBoxes } from "../usePayoutBoxes.js";
 import { verifiedTerms } from "../verify.js";
 import { CancelButton } from "./Trade.js";
 import "../account.css";
@@ -242,12 +245,16 @@ function Body({ session }: { session: Session }) {
             </nav>
             <section id="positions" className="stack account-group" aria-labelledby="positions-title" tabIndex={-1}>
                 <h2 className="account-section-title" id="positions-title">Positions</h2>
-                <Panel title="Your bets">
-                    {!holdings ? (holdingsError ? <ErrorBox error={holdingsError} onRetry={() => void refreshHoldings()} /> : <Loading what="balances" />)
-                        : index ? <ClaimsTable index={index} holdings={holdings} />
-                        : indexError ? <ErrorBox error={indexError} onRetry={() => void reloadIndex()} /> : <Loading what="markets" />}
-                </Panel>
                 <Boxes session={session} index={index} deposits={log.filter(e => e.kind === "autopay" && e.status === "confirmed").length} />
+                {(!holdings || holdings.assets.size > 0) && (
+                    <Panel title="Shares in wallet">
+                        {!holdings ? (holdingsError ? <ErrorBox error={holdingsError} onRetry={() => void refreshHoldings()} /> : <Loading what="balances" />)
+                            : index ? <ClaimsTable index={index} holdings={holdings} />
+                            : indexError ? <ErrorBox error={indexError} onRetry={() => void reloadIndex()} /> : <Loading what="markets" />}
+                    </Panel>
+                )}
+                {holdings && !holdings.assets.size && indexError && !index
+                    ? <ErrorBox error={indexError} onRetry={() => void reloadIndex()} /> : null}
             </section>
             <section id="orders" className="stack account-group" aria-labelledby="orders-title" tabIndex={-1}>
                 <h2 className="account-section-title" id="orders-title">Orders</h2>
@@ -322,9 +329,9 @@ function Body({ session }: { session: Session }) {
                         </ul>
                     )}
                 </Panel>
-                <Panel title="Winnings collected">
-                    <p className="account-paid"><strong>{sats(paid)}</strong> <span className="muted small">confirmed manual claims from this browser</span></p>
-                    {payouts.length > 0 && (
+                {payouts.length > 0 && (
+                    <Panel title="Manual claims">
+                        <p className="account-paid"><strong>{sats(paid)}</strong> <span className="muted small">confirmed in this browser</span></p>
                         <ul className="plain account-history-summary">
                             {payouts.map((e) => (
                                 <li key={e.id}>
@@ -332,8 +339,8 @@ function Body({ session }: { session: Session }) {
                                 </li>
                             ))}
                         </ul>
-                    )}
-                </Panel>
+                    </Panel>
+                )}
                 <Panel title="Activity (this browser)">
                     <History log={log.filter((e) => e.status !== "dismissed")} question={question} />
                 </Panel>
@@ -342,13 +349,10 @@ function Body({ session }: { session: Session }) {
     );
 }
 
-const sharesIn = (c: CoinJson, assetId: string) => c.assets.filter((a) => a.assetId === assetId).reduce((s, a) => s + BigInt(a.amount), 0n);
-
 function Boxes({ session, index, deposits }: { session: Session; index: Map<string, MarketJson> | null; deposits: number }) {
     const { holdings, config } = useApp();
     const candidates = holdings ? Array.from(index?.values() ?? []).filter(m => canEnablePayout(m, config) && payoutReview(holdings.assets, m)) : [];
-    const boxes = useAsync(() => api<{ boxes: BoxJson[] }>(`/api/boxes?ownerScript=${session.script}`).then((r) => r.boxes), [session.script, deposits]);
-    useLive(() => boxes.reload());
+    const boxes = usePayoutBoxes(session, { index, deposits });
     const rows = (boxes.data ?? []).flatMap((b) => b.coins.map((c) => ({ b, c, m: index?.get(b.marketId) })));
     const history = (boxes.data ?? []).filter(b => b.status === "claimed" || index?.get(b.marketId)?.vault.phase === "resolved");
     return (
@@ -362,21 +366,22 @@ function Boxes({ session, index, deposits }: { session: Session; index: Map<stri
                         : "Automatic payout setup is unavailable. Collect winnings from each market after settlement."}</EmptyState>
                 ) : rows.length > 0 && (
                     <div className="table-wrap">
-                        <table className="data stacked">
-                            <thead><tr><th scope="col">Market</th><th scope="col">Shares</th><th scope="col">Payout</th><th scope="col"><span className="sr-only">Action</span></th></tr></thead>
+                        <table className="data stacked payout-active">
+                            <thead><tr><th scope="col">Market</th><th scope="col">Shares</th><th scope="col">Wallet return</th><th scope="col"><span className="sr-only">Action</span></th></tr></thead>
                             <tbody>
-                                {rows.map(({ b, c, m }) => (
-                                    <tr key={`${c.txid}:${c.vout}`}>
-                                        <td data-label="Market"><Link to={`/markets/${enc(b.marketId)}`}>{m?.question ?? b.marketId}</Link></td>
-                                        <td data-label="Shares">
-                                            {m?.terms
-                                                ? `${n(sharesIn(c, m.terms.assets.yes))} ${m.outcomes[0]}, ${n(sharesIn(c, m.terms.assets.no))} ${m.outcomes[1]}`
-                                                : c.assets.map((a) => `${n(a.amount)} × ${short(a.assetId)}`).join(", ")}
-                                        </td>
-                                        <td data-label="Payout">{m?.vault.phase === "resolved" ? "Payout pending" : "Waiting for result"}</td>
-                                        <td>{m && b.status === "watching" && <WithdrawButton session={session} m={m} coin={c} onDone={boxes.reload} />}</td>
-                                    </tr>
-                                ))}
+                                {rows.map(({ b, c, m }) => {
+                                    const estimate = m && payoutProjection(m, [c]);
+                                    return (
+                                        <tr key={c.txid + ":" + c.vout}>
+                                            <td data-label="Market"><Link to={"/markets/" + enc(b.marketId)}>{m?.question ?? b.marketId}</Link></td>
+                                            <td>{estimate && m
+                                                ? n(estimate.yes) + " " + m.outcomes[0] + ", " + n(estimate.no) + " " + m.outcomes[1]
+                                                : c.assets.map(a => a.amount + " × " + short(a.assetId)).join(", ")}</td>
+                                            <td>{estimate ? <PayoutProgress estimate={estimate} /> : "Payout details unavailable"}</td>
+                                            <td>{m && b.status === "watching" && <WithdrawButton session={session} m={m} coin={c} onDone={boxes.reload} />}</td>
+                                        </tr>
+                                    );
+                                })}
                             </tbody>
                         </table>
                     </div>
@@ -385,8 +390,7 @@ function Boxes({ session, index, deposits }: { session: Session; index: Map<stri
                 <ul className="plain account-history-summary">
                     {history.map(b => {
                         const market = index?.get(b.marketId);
-                        const key = [session.script, b.script, market?.vault.outcome, ...b.coins.map(c => c.txid + ":" + c.vout)].join("/");
-                        return <li key={key}>
+                        return <li key={b.script}>
                             {market?.vault.phase === "resolved" && market.vault.outcome
                                 ? <PayoutReceipts box={b} session={session} market={market} />
                                 : <Link to={`/markets/${enc(b.marketId)}`}>View market for payout details</Link>}
@@ -401,7 +405,9 @@ function Boxes({ session, index, deposits }: { session: Session; index: Map<stri
 function WithdrawButton({ session, m, coin, onDone }: { session: Session; m: MarketJson; coin: CoinJson; onDone(): void }) {
     const { chain, config, refreshHoldings } = useApp();
     const act = useAction();
+    const now = useNow(1000);
     if (!chain) return null;
+    const trading = canTradeMarket(m, now);
     const withdraw = () => act.run(async (step) => {
         step("Verifying the market against the Arkade indexer");
         const terms = await verifiedTerms(chain, config, m);
@@ -410,11 +416,18 @@ function WithdrawButton({ session, m, coin, onDone }: { session: Session; m: Mar
             (ctx) => withdrawBox(ctx, session, terms, coin));
         onDone();
         void refreshHoldings();
-        return <>Moved to your wallet. You can cash out from the market page. <Txid txid={r.txid} /></>;
+        return <>Moved to your wallet. <Txid txid={r.txid} /></>;
     });
+    const button = <button type="button" className="btn small" disabled={act.busy} onClick={() => void withdraw()}>
+        {act.busy ? "Withdrawing…" : trading ? "Withdraw to cash out" : "Withdraw to wallet"}
+    </button>;
     return (
         <>
-            <button type="button" className="btn small" disabled={act.busy} onClick={() => void withdraw()}>{act.busy ? "Withdrawing…" : "Withdraw to cash out"}</button>
+            {trading ? button : <details className="payout-withdraw">
+                <summary>Manage payout</summary>
+                <p>Withdrawing stops automatic payout for these shares. Collect any winnings yourself on the market page.</p>
+                {button}
+            </details>}
             <ActionStatus s={act} />
         </>
     );
