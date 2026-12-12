@@ -32,6 +32,9 @@ const other = "Boreal";
 const label = "Heat " + randomBytes(3).readUIntBE(0, 3);
 const question = `Will Aurora beat Boreal in ${label}?`;
 const withResolution = process.argv.includes("--resolve");
+const keeperResult = process.argv.includes("--keeper-result");
+const interruptResult = keeperResult || process.argv.includes("--interrupt-result");
+assert(!interruptResult || withResolution, "--interrupt-result requires --resolve");
 const interruptListing = process.argv.includes("--interrupt-listing");
 const lostListingReply = process.argv.includes("--lost-listing-reply");
 const returnUnlisted = process.argv.includes("--return-unlisted");
@@ -96,13 +99,13 @@ async function makeWallet(page, destination) {
     return { address, amount: Number(amountSats), script: hex.encode(ArkAddress.decode(address).pkScript) };
 }
 
-async function interruptCreationPost({ url, start, read, forward = false }) {
+async function interruptMakerPost({ url, start, read, forward = false }) {
     let captured;
     await maker.route(url, async route => {
         if (route.request().method() !== "POST") return route.continue();
         const abort = () => route.abort().catch(() => undefined);
         try {
-            const value = read(route.request().postDataJSON());
+            const value = read(route.request());
             if (forward) {
                 const response = await route.fetch({ timeout: 20_000, maxRedirects: 0 });
                 assert(response.ok(), "Interrupted POST returned " + response.status());
@@ -122,9 +125,9 @@ async function interruptCreationPost({ url, start, read, forward = false }) {
                 return pending?.txid === txid && !!pending.sealed?.ciphertext && !pending.checkpoints;
             }, captured.value), "The wallet sealed the signed checkpoints before finalization");
         }
-        await maker.close();
-    } finally {
         await captured.abort();
+    } finally {
+        await maker.close();
     }
     if (captured.error) throw captured.error;
     maker = observe(await makerContext.newPage());
@@ -145,14 +148,15 @@ async function recoverCreation(makerWallet, create) {
         if (request.url() === finalize) finalizations.push(request.postDataJSON().arkTxid);
         if (request.url() === publish) registrations++;
     };
-    const finalizedId = ({ arkTxid }) => {
+    const finalizedId = request => {
+        const { arkTxid } = request.postDataJSON();
         assert.match(arkTxid, /^[0-9a-f]{64}$/);
         return arkTxid;
     };
     makerContext.on("request", track);
     try {
         step("Close the creator after share issuance finalizes but before its reply");
-        const genesisTxid = await interruptCreationPost({ url: finalize, start: create, read: finalizedId, forward: true });
+        const genesisTxid = await interruptMakerPost({ url: finalize, start: create, read: finalizedId, forward: true });
 
         step("Reopen the draft and recover issued shares without submitting another transaction");
         await maker.goto(new URL("/portfolio", base).href);
@@ -182,16 +186,17 @@ async function recoverCreation(makerWallet, create) {
         }
 
         step("Close the creator while vault finalization is still waiting to be sent");
-        const vaultTxid = await interruptCreationPost({ url: finalize, start: () => fund.click(), read: finalizedId });
+        const vaultTxid = await interruptMakerPost({ url: finalize, start: () => fund.click(), read: finalizedId });
         assert.notEqual(vaultTxid, genesisTxid);
         assert.equal(submissions, 2);
         assert.equal(registrations, 0);
 
         step("Recover vault funding and close the creator after publication but before its reply");
-        const marketId = await interruptCreationPost({
+        const marketId = await interruptMakerPost({
             url: publish,
             start: () => maker.goto(createUrl),
-            read: request => {
+            read: post => {
+                const request = post.postDataJSON();
                 assert.match(request.marketId, /^[0-9a-f]{32}$/);
                 assert.equal(request.genesisTxid, genesisTxid);
                 assert.equal(request.vaultTxid, vaultTxid);
@@ -220,6 +225,79 @@ async function recoverCreation(makerWallet, create) {
             { kind: "vault", marketId, txid: vaultTxid, status: "confirmed" },
             { kind: "genesis", marketId, txid: genesisTxid, status: "confirmed" },
         ]);
+    } finally {
+        makerContext.off("request", track);
+    }
+}
+
+async function recoverResult(marketPath, sign) {
+    const certificatesUrl = new URL("/api" + marketPath + "/certificates", base).href;
+    const submitUrl = new URL("/v1/tx/submit", arkServer).href;
+    let submissions = 0;
+    const track = request => {
+        if (request.method() === "POST" && request.url() === submitUrl) submissions++;
+    };
+    makerContext.on("request", track);
+    try {
+        if (keeperResult) {
+            step("Interrupt the creator's direct vault submission so the keeper must settle");
+            await maker.route(submitUrl, route => route.request().method() === "POST" ? route.abort("connectionreset") : route.continue());
+        }
+        step("Close the creator before the server receives the signed result");
+        const signedBody = await interruptMakerPost({
+            url: certificatesUrl,
+            start: () => sign.click(),
+            read: request => request.postData(),
+        });
+        assert(signedBody, "The interrupted request carried a certificate");
+        const signed = JSON.parse(signedBody);
+        assert.equal(signed.outcome, "yes");
+        assert.match(signed.signature, /^[0-9a-f]{128}$/);
+        assert.match(signed.evidenceDigest, /^[0-9a-f]{64}$/);
+        const before = await api("/api" + marketPath);
+        assert.equal(before.resolution.certificate, null);
+        if (keeperResult) {
+            assert.equal(before.vault.phase, "open");
+            assert.equal(submissions, 1, "The browser tried direct settlement once");
+        }
+        const initialSubmissions = submissions;
+        assert(initialSubmissions <= 1, "The creator submitted at most one resolve transaction");
+
+        step("Reopen Portfolio and deliver the exact same certificate");
+        const portfolio = new URL("/portfolio", base).href;
+        const [response] = await Promise.all([
+            maker.waitForResponse(r => r.url() === certificatesUrl && r.request().method() === "POST", { timeout: 45_000 }),
+            maker.goto(portfolio),
+        ]);
+        assert.equal(response.request().postData(), signedBody);
+        assert(response.ok(), "Recovered certificate POST returned " + response.status());
+        assert.equal((await response.json()).accepted, true);
+        await expect(maker).toHaveURL(portfolio);
+        const accepted = (await api("/api" + marketPath)).resolution.certificate;
+        assert(accepted, "The server retained the recovered certificate");
+        assert.deepEqual({ ...accepted, issuedAt: signed.issuedAt }, signed);
+
+        step("Review the delivered result without signing again");
+        await maker.goto(new URL(marketPath, base).href);
+        const result = panel(maker, "Your signed result");
+        await expect(result).toContainText(outcome);
+        await expect(result).toContainText("Certificate delivered");
+        await expect(result).toContainText("The vault recorded this result", { timeout: 60_000 });
+        await expect(result.locator(".result-progress li[data-done=true]")).toHaveCount(3);
+        await expect(maker.getByRole("button", { name: /^Sign and resolve:/ })).toHaveCount(0);
+        if (process.env.APM_CAPTURE_DIR) {
+            try {
+                for (const width of [320, 1440]) {
+                    await maker.setViewportSize({ width, height: 900 });
+                    await result.scrollIntoViewIfNeeded();
+                    assert(await maker.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Signed result overflow");
+                    await result.screenshot({ path: process.env.APM_CAPTURE_DIR + "/signed-result-" + width + ".png" });
+                }
+            } finally {
+                await maker.setViewportSize({ width: 1440, height: 940 });
+            }
+        }
+        assert.equal(submissions, initialSubmissions, "Certificate recovery did not submit a resolve transaction");
     } finally {
         makerContext.off("request", track);
     }
@@ -682,7 +760,24 @@ async function tradeAndResolve({ close, market, marketPath, marketId, offer, mak
         await resolve.getByRole("checkbox", { name: /this cannot be undone/ }).check();
         const sign = resolve.getByRole("button", { name: `Sign and resolve: ${outcome}`, exact: true });
         await expect(sign).toBeEnabled({ timeout: 15_000 });
-        await sign.click();
+        if (interruptResult) {
+            const confirm = resolve.getByRole("checkbox", { name: /this cannot be undone/ });
+            await resolve.getByRole("radio", { name: other + " wins", exact: true }).check();
+            await expect(confirm).not.toBeChecked();
+            await expect(resolve.getByRole("button", { name: "Sign and resolve: " + other, exact: true })).toBeDisabled();
+            await resolve.getByRole("radio", { name: outcome + " wins", exact: true }).check();
+            await confirm.check();
+            await resolve.getByLabel(/^Note/).fill("Official finish order puts Aurora first.");
+            await expect(confirm).not.toBeChecked();
+            await expect(sign).toBeDisabled();
+            await confirm.check();
+            if (process.env.APM_CAPTURE_DIR) {
+                await resolve.screenshot({ path: process.env.APM_CAPTURE_DIR + "/sign-result.png" });
+            }
+            await recoverResult(marketPath, sign);
+        } else {
+            await sign.click();
+        }
         await expect.poll(async () => (await api(`/api${marketPath}`)).vault.outcome, { timeout: 60_000 }).toBe("yes");
 
         step("Check the offline payout and reopen the buyer's Portfolio");

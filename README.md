@@ -42,6 +42,14 @@ Reopen [Portfolio](http://127.0.0.1:41900/portfolio) with the original wallet in
 
 The draft and transaction IDs stay in this browser. Signed checkpoints are encrypted with the wallet key. Keep the browser data until the market opens. A recovery phrase alone cannot restore this draft.
 
+## Sign a result and follow settlement
+
+After trading closes, open your market with its resolver wallet. In **Resolve this market**, choose the winner or a 50/50 split. Review the payout per share, confirm the decision and sign. Changing the outcome or the optional note clears your confirmation. The certificate contains the evidence digest. The note itself stays out of the certificate and the browser’s activity log.
+
+**Your signed result** tracks signing, certificate delivery and vault settlement separately. A delivered certificate can still be waiting for settlement. The keeper can use the certificate to settle if the wallet’s direct submission fails and the required signatures are present.
+
+If you lose the connection, reopen the same wallet in the same browser on the original deployment. Any page retries undelivered results on unlock, on reconnect and every 20 seconds. The wallet verifies the original signature and checks whether the server already has it. Recovery never signs again or submits another vault transaction from your browser. You can also use **Portfolio → Pending → Check now** or **Retry delivery** on the market. Keep the browser data until delivery succeeds. The recovery phrase alone cannot restore an undelivered certificate.
+
 ## Recover an interrupted order
 
 If listing stops partway through, reopen [Portfolio](http://127.0.0.1:41900/portfolio) in the same browser with the original wallet. Keep the tab open. Portfolio checks the order history and the original funding output on load and every 20 seconds. If the market still accepts the order, it can finish listing without signing or sending a second deposit. It also recognizes an order that already filled.
@@ -96,6 +104,8 @@ Run the browser tests with the app up. With at least one listed market, `pnpm te
 `pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, saves the market before wallet setup, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer, then reopen Portfolio and check its automatic receipt without the local activity log. The test also interrupts the market page’s proof request and checks that retrying restores the same verified payment. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
 
 Run `pnpm test:markets --resume-create --resolve` to close the creator tab after share issuance, before vault finalization and after publication. The test reopens setup from Portfolio, checks for exactly two transaction submissions and one publication, then trades and verifies the offline payout.
+
+Run `pnpm test:markets --resolve --interrupt-result` to interrupt certificate delivery and verify that Portfolio sends the same signed result after reopening. Use `--keeper-result` in place of `--interrupt-result` to also block the wallet’s direct settlement. Both runs check the creator’s receipt and the offline buyer’s payout.
 
 Run `pnpm test:markets --enable-later --resolve` to buy without automatic payout, enable it in Portfolio, withdraw, then enable it again on the market page. The browser test checks the offline winner’s payout and the losing seller’s deposit return. Omit `--resolve` for a faster check through the second deposit.
 

@@ -4,6 +4,7 @@ import { BINARY_VECTORS, redemptionPayout } from "../../core/payout.js";
 import type { CoinJson, MarketJson, OfferJson, TradeJson } from "../../shared/api.js";
 import { api, enc, useLive } from "../api.js";
 import { canEnablePayout, confirmPending, logged, payoutReview, sleep, withdrawBox, type Holdings, type Session } from "../chain.js";
+import { retrySignedResults, signedResult } from "../resolution.js";
 import { readDraft } from "../creation.js";
 import { useApp } from "../ctx.js";
 import { PageTitle, WalletGate } from "../Flow.js";
@@ -198,10 +199,12 @@ const STATUS_TEXT: Record<LogEntry["status"], string> = {
     unregistered: "Funded · listing pending",
     cancelled: "Cancelled · deposit returned",
     dismissed: "Dismissed",
+    signed: "Certificate saved · delivery pending",
+    delivered: "Certificate delivered",
 };
 
 function Body({ session }: { session: Session }) {
-    const { chain, holdings, holdingsError, refreshHoldings } = useApp();
+    const { config, chain, holdings, holdingsError, refreshHoldings } = useApp();
     const now = useNow(1000);
     const { index, error: indexError, reload: reloadIndex } = useMarketIndex();
     const server = useAsync(() => api<{ offers: OfferJson[]; trades: TradeJson[] }>(`/api/portfolio?script=${session.script}`), [session.script]);
@@ -209,10 +212,11 @@ function Body({ session }: { session: Session }) {
     const log = useLog(session.script);
     const [checking, setChecking] = useState(false);
     const [checkError, setCheckError] = useState("");
-    const check = useCallback(async () => {
+    const check = useCallback(async (results = false) => {
         if (!chain) return;
         setChecking(true);
         try {
+            if (results) await retrySignedResults(chain, session, config);
             if (await confirmPending(chain, session)) {
                 server.reload();
                 void refreshHoldings();
@@ -223,14 +227,14 @@ function Body({ session }: { session: Session }) {
         } finally {
             setChecking(false);
         }
-    }, [chain, session, server.reload, refreshHoldings]);
+    }, [chain, session, config, server.reload, refreshHoldings]);
     useEffect(() => {
         void check();
         const t = setInterval(() => void check(), 20_000);
         return () => clearInterval(t);
     }, [check]);
 
-    const pending = log.filter((e) => PENDING.includes(e.status));
+    const pending = log.filter(e => PENDING.includes(e.status) && (e.status !== "signed" || signedResult(e, config)));
     const payouts = log.filter((e) => e.kind === "redeem" && e.status === "confirmed");
     const paid = payouts.reduce((s, e) => s + BigInt(e.sats ?? "0"), 0n);
     let draft: ReturnType<typeof readDraft> = null;
@@ -344,7 +348,7 @@ function Body({ session }: { session: Session }) {
             </section>
             <section id="activity" className="stack account-group" aria-labelledby="activity-title" tabIndex={-1}>
                 <h2 className="account-section-title" id="activity-title">Activity</h2>
-                <Panel title="Pending" actions={<button type="button" className="btn small" disabled={checking || !chain} onClick={() => void check()}>{checking ? "Checking…" : "Check now"}</button>}>
+                <Panel title="Pending" actions={<button type="button" className="btn small" disabled={checking || !chain} onClick={() => void check(true)}>{checking ? "Checking…" : "Check now"}</button>}>
                     {checkError && <p className="error" role="alert">{checkError}</p>}
                     {pending.length === 0 ? <p className="state">No pending actions in this browser.</p> : (
                         <ul className="plain pending">
@@ -495,7 +499,8 @@ function PendingItem({ e, session, question, onListed, checking, draftId }: {
             {e.error && !act.error && <p className="muted small">{e.error}</p>}
             {e.returnTxid ? <p className="small">Return transaction <Txid txid={e.returnTxid} /></p> : listing && <p>{instruction}</p>}
             {deposit && <p>Checking that your shares and deposit reached automatic payout. No additional transfer is needed.</p>}
-            {!e.returnTxid && !deposit && <div className="row-actions">
+            {e.status === "signed" && <p>Delivery retries while this wallet is open. Open the market to review your signed result.</p>}
+            {!e.returnTxid && !deposit && e.status !== "signed" && <div className="row-actions">
                 {listing ? <>
                     {!e.returnOnly && <button type="button" className="btn small" disabled={!chain || checking || act.busy} onClick={() => void retry()}>Retry listing</button>}
                     {!e.autoList && <button type="button" className={e.returnOnly ? "btn small primary" : "btn small ghost"} disabled={!chain || checking || act.busy} onClick={() => void cancel()}>Cancel and return deposit</button>}

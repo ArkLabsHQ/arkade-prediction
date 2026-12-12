@@ -2,10 +2,10 @@ import { useRef, useState, type ReactNode, type Ref } from "react";
 import { CARRIER_SATS, mergeSets, mintSets, redeemAll } from "../../core/actions.js";
 import { MIN_BET_SATS, minFillFor, offerTooSmall, type Side } from "../../core/offers.js";
 import { BINARY_VECTORS, redemptionPayout, type BinaryOutcome } from "../../core/payout.js";
-import type { CertificateJson, MarketJson, OfferJson, Outcome } from "../../shared/api.js";
+import type { MarketJson, OfferJson, Outcome } from "../../shared/api.js";
 import { api, enc, refreshOffers } from "../api.js";
 import {
-    canEnablePayout, cancelFresh, ensureBox, fillWithRetry, logged, oracleKeyFor, postOrder, resolveAsOracle, sendCertificate, type Chain, type Session,
+    canEnablePayout, cancelFresh, ensureBox, fillWithRetry, logged, postOrder, type Chain, type Session,
 } from "../chain.js";
 import { useApp } from "../ctx.js";
 import { fillable, planFill, type Plan } from "../fills.js";
@@ -15,6 +15,7 @@ import { canTradeMarket } from "../marketStatus.js";
 import { PayoutProgress } from "../PayoutProgress.js";
 import { PayoutReceipts } from "../PayoutReceipts.js";
 import { payoutProjection } from "../payoutProjection.js";
+import { Resolve } from "../Resolve.js";
 import { PayoutSetup } from "../PayoutSetup.js";
 import { ORDER_EXPIRIES, orderExpiry } from "../orderExpiry.js";
 import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction } from "../ui.js";
@@ -84,7 +85,7 @@ export function TradePanels({ m, offers, offersError, retryOffers, trading, now,
             {trading && <OrderForm key={orderSeed ? `${orderSeed.side}:${orderSeed.outcome}` : "order"} {...live}
                 initialChoice={orderSeed ?? choice} disclosureRef={orderPanel} />}
             {unsettled && <Sets {...live} trading={trading} />}
-            {unsettled && oracleKeyFor(session, m) && <Resolve {...live} now={now} />}
+            <Resolve key={session.script + m.terms.binding} {...live} now={now} unsettled={unsettled} />
         </>
     );
 }
@@ -612,64 +613,5 @@ export function CancelButton({ o, label, onDone }: { o: OfferJson; label: string
             <button type="button" className="btn small" disabled={act.busy} onClick={() => void cancel()}>{act.busy ? "Cancelling…" : "Cancel"}</button>
             <ActionStatus s={act} />
         </>
-    );
-}
-
-function Resolve({ m, chain, session, onChanged, now }: Live & { now: number }) {
-    const { config } = useApp();
-    const [outcome, setOutcome] = useState<BinaryOutcome>("yes");
-    const [note, setNote] = useState("");
-    const [sure, setSure] = useState(false);
-    const [unsent, setUnsent] = useState<CertificateJson | null>(null);
-    const act = useAction();
-    const early = now < Number(m.terms!.closeAtUnix) * 1000;
-    const resolve = () => act.run(async (step) => {
-        step(VERIFYING);
-        const terms = await verifiedTerms(chain, config, m);
-        step("Signing the attestation and resolving the vault");
-        const r = await resolveAsOracle(chain, session, m, terms, outcome, note.trim());
-        onChanged();
-        setUnsent(r.postError ? r.certificate : null);
-        if (!r.txid && r.postError) throw new Error(`The resolve transaction failed (${r.resolveError}) and the server refused the certificate (${r.postError}).`);
-        return (
-            <>
-                {r.txid ? <>Vault resolved to {outcomeName(m, outcome)}. <Txid txid={r.txid} /></> : <>The resolve transaction failed: {r.resolveError}. The server's keeper can submit it from your certificate.</>}
-                {r.postError ? ` The server refused the certificate: ${r.postError}.` : " Certificate delivered to the server."}
-            </>
-        );
-    });
-    const resend = () => act.run(async () => {
-        const { postError } = await sendCertificate(m.id, unsent!);
-        if (postError) throw new Error(postError);
-        setUnsent(null);
-        onChanged();
-        return "Certificate delivered to the server.";
-    });
-    return (
-        <Panel title="Resolve this market" className="resolve">
-            <p className="muted small">This wallet holds the market's oracle key. Your signature decides the payout and is final and public.</p>
-            {early && <p className="notice warn">The vault accepts a resolution only after close time ({when(fromUnix(m.terms!.closeAtUnix))}).</p>}
-            <fieldset className="choices">
-                <legend>Outcome</legend>
-                {(["yes", "no", "invalid"] as const).map((o) => (
-                    <label key={o} className="radio">
-                        <input type="radio" name="resolve-outcome" value={o} checked={outcome === o} onChange={() => setOutcome(o)} />
-                        {o === "invalid" ? "Invalid: every share pays half" : `${outcomeName(m, o)} wins`}
-                    </label>
-                ))}
-            </fieldset>
-            <label className="field">
-                <span>Note (part of the signed evidence)</span>
-                <textarea rows={2} maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} />
-            </label>
-            <label className="check">
-                <input type="checkbox" checked={sure} onChange={(e) => setSure(e.target.checked)} /> I understand this cannot be undone.
-            </label>
-            <button type="button" className="btn danger wide" disabled={!sure || early || act.busy} onClick={() => void resolve()}>
-                Sign and resolve: {outcomeName(m, outcome)}
-            </button>
-            {unsent && <button type="button" className="btn wide" disabled={act.busy} onClick={() => void resend()}>Re-send certificate</button>}
-            <ActionStatus s={act} />
-        </Panel>
     );
 }

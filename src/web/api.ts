@@ -7,7 +7,7 @@ export class ApiError extends Error {
     }
 }
 
-export async function api<T>(path: string, opts: { method?: "GET" | "POST"; body?: unknown } = {}): Promise<T> {
+export async function api<T>(path: string, opts: { method?: "GET" | "POST"; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
     const headers: Record<string, string> = {};
     if (opts.body !== undefined) headers["content-type"] = "application/json";
     let res: Response;
@@ -15,6 +15,7 @@ export async function api<T>(path: string, opts: { method?: "GET" | "POST"; body
         res = await fetch(path, {
             method: opts.method ?? (opts.body === undefined ? "GET" : "POST"),
             headers,
+            signal: opts.signal,
             body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
         });
     } catch {

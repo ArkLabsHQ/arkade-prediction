@@ -1,0 +1,74 @@
+.resolve .result-choices {
+    margin: 0;
+    border: 0;
+    min-width: 0;
+    padding: 0;
+    display: grid;
+    gap: 6px;
+}
+.result-choices legend { padding: 0 0 6px; }
+.result-choices label {
+    display: grid;
+    align-items: center;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: var(--s2);
+    padding: 10px;
+    background: var(--bg);
+    box-shadow: inset 0 0 0 1px var(--line-2);
+    cursor: pointer;
+    transition: background .2s, box-shadow .2s;
+}
+.result-choices label:has(:checked) { background: #312456; box-shadow: inset 0 0 0 1px var(--purple-hi); }
+.result-choices label:has(:focus-visible) { outline: 2px solid var(--orange-hi); }
+.result-choices input[type=radio] { margin: 0; accent-color: var(--purple-hi); }
+.result-choices small { font-variant-numeric: tabular-nums; color: var(--fg-2); }
+.result-choices span, .resolve .btn, .signed-result h3 { overflow-wrap: anywhere; white-space: normal; }
+.signed-result h3 { margin: 0; font-size: 21px; line-height: 1.15; letter-spacing: -.03em; }
+.result-progress {
+    display: flex;
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    justify-content: space-between;
+}
+.result-progress li { position: relative; flex: 1; text-align: center; font-size: 12px; color: var(--fg-2); }
+.result-progress li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    top: 12px;
+    height: 2px;
+    left: calc(50% + 17px);
+    right: calc(-50% + 17px);
+    background: var(--line-2);
+}
+.result-progress li[data-done=true]:has(+ [data-done=true])::after {
+    background: var(--bid);
+    transform-origin: left;
+    animation: result-line .35s ease-out both;
+}
+.result-progress span[aria-hidden] {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    margin: 0 auto 6px;
+    background: var(--bg);
+    border: 1px solid var(--line-2);
+    font-weight: 750;
+}
+.result-progress [data-done=true] span[aria-hidden] {
+    border-color: var(--bid);
+    color: var(--bid);
+    background: color-mix(in srgb, var(--bid) 12%, var(--bg));
+    animation: trade-appear .2s ease-out both;
+}
+.result-status { background: var(--bg); padding: 12px; }
+.result-status p { color: var(--fg-2); font-size: 13px; margin: 3px 0 0; }
+.result-proof { display: grid; grid-template-columns: 1fr auto; gap: 6px; margin: 0; font-size: 13px; }
+.result-proof dt { color: var(--fg-2); }
+.result-proof dd { margin: 0; text-align: right; }
+@keyframes result-line { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@media (prefers-reduced-motion: reduce) {
+    .result-choices label { transition: none; }
+    .result-progress span[aria-hidden], .result-progress li::after { animation: none !important; }
+}

@@ -5,6 +5,7 @@ import { connectChain, openSession, readHoldings, type Chain, type Holdings, typ
 import { AppCtx, useApp, type AppState } from "./ctx.js";
 import { errMsg, n, short } from "./format.js";
 import { hasKeystore, isOpenKeystore, unlockKeystore } from "./keystore.js";
+import { retrySignedResults } from "./resolution.js";
 import { Demo } from "./pages/Demo.js";
 import { CreatePage } from "./pages/Create.js";
 import { MarketPage } from "./pages/Market.js";
@@ -94,6 +95,18 @@ function Shell({ config }: { config: ConfigJson }) {
         setSession(null);
         await session?.wallet.dispose();
     }, [session]);
+
+    useEffect(() => {
+        if (!chain || !session) return;
+        const retry = () => void retrySignedResults(chain, session, config);
+        retry();
+        const timer = setInterval(retry, 20_000);
+        window.addEventListener("online", retry);
+        return () => {
+            clearInterval(timer);
+            window.removeEventListener("online", retry);
+        };
+    }, [config, chain, session]);
 
     const app = useMemo<AppState>(
         () => ({ config, chain, chainError, openingWallet, reconnect, session, setSession, lock, holdings, holdingsError, refreshHoldings }),

@@ -1,7 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
-import type { Outcome, PostOfferRequest } from "../shared/api.js";
+import type { CertificateJson, Outcome, PostOfferRequest } from "../shared/api.js";
 
-export type ActionKind = "buy" | "sell" | "mint" | "merge" | "post" | "cancel" | "redeem" | "autopay" | "withdraw" | "genesis" | "vault" | "resolve";
+export type ActionKind = "buy" | "sell" | "mint" | "merge" | "post" | "cancel" | "redeem" | "autopay" | "withdraw" | "genesis" | "vault" | "resolve" | "attest";
 
 /**
  * signing: built, not yet handed to Arkade. submitting: txid known, submission in flight.
@@ -9,7 +9,7 @@ export type ActionKind = "buy" | "sell" | "mint" | "merge" | "post" | "cancel" |
  * uncertain: submission errored after the txid was fixed, so it may still have landed.
  * unregistered: an order is funded but the server has not indexed it yet.
  */
-export type LogStatus = "signing" | "submitting" | "accepted" | "confirmed" | "uncertain" | "failed" | "unregistered" | "cancelled" | "dismissed";
+export type LogStatus = "signing" | "submitting" | "accepted" | "confirmed" | "uncertain" | "failed" | "unregistered" | "cancelled" | "dismissed" | "signed" | "delivered";
 
 export interface LogEntry {
     id: string;
@@ -24,6 +24,7 @@ export interface LogEntry {
     /** Sats paid (buy, mint, buy order lock) or received (sell, merge, redeem). */
     sats?: string;
     error?: string;
+    result?: { network: string; deploymentId: string; binding: string; certificate: CertificateJson };
     post?: PostOfferRequest;
     deposit?: { script: string; assets: { assetId: string; amount: string }[] };
     autoList?: boolean;
@@ -31,7 +32,7 @@ export interface LogEntry {
     returnTxid?: string;
 }
 
-export const PENDING: LogStatus[] = ["signing", "submitting", "accepted", "uncertain", "unregistered"];
+export const PENDING: LogStatus[] = ["signing", "submitting", "accepted", "uncertain", "unregistered", "signed"];
 
 const keyOf = (script: string) => `apm.log.${script}`;
 const EMPTY: LogEntry[] = [];
