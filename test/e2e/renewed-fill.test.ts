@@ -5,7 +5,7 @@ import { postOffer, walletParty } from "../../src/core/actions.js";
 import { renewCovenantVtxos } from "../../src/core/renewal.js";
 import { offerTermsToJson, type OfferJson } from "../../src/shared/api.js";
 import { fillWithRetry } from "../../src/web/chain.js";
-import { hasIndexedOutput } from "../../src/web/confirmation.js";
+import { hasIndexedOutput } from "../../src/core/confirmation.js";
 import { connectArkade, faucet, indexerProvider, newWallet, waitFor } from "./env.js";
 import { assetBalance, coinAt, network } from "./market.js";
 

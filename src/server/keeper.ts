@@ -1,4 +1,5 @@
 import { hex } from "@scure/base";
+import { hasIndexedOutput } from "../core/confirmation.js";
 import { assetIdOf } from "../core/assets.js";
 import { sha256Hex } from "../core/encoding.js";
 import {
@@ -14,11 +15,11 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { MIN_BET_SATS, fillAllowed, minFillFor, offerContract, type OfferTerms } from "../core/offers.js";
 import { renewCovenantVtxos, type RenewTarget } from "../core/renewal.js";
 import { coinFromJson, offerTermsFromJson, offerTermsToJson, termsToJson, type CoinJson, type OfferTermsJson } from "../shared/api.js";
-import { all, now, run, type Db } from "./db.js";
+import { all, now, run, tx, type Db } from "./db.js";
 import type { WriterLease } from "./lease.js";
 import { auditGenesis, getMarket, marketTerms, reconcileVault, type Deps, type MarketRow } from "./markets.js";
 import { getOffer, openOffers, recordTrade, refreshOffer, registerOffer } from "./offers.js";
-import { watchedBoxes } from "./boxes.js";
+import { BoxScanner } from "./boxes.js";
 import { identifyFundedVault } from "../core/audit.js";
 import { Delegations } from "./delegations.js";
 import { certifyRace } from "./demo.js";
@@ -46,19 +47,15 @@ const RETRYABLE_ACTIVATION = /insufficient funds|below the \d+-sat carrier|not v
 
 /** Classifies an ambiguous submission from authoritative indexer state; a timeout alone never means failure. */
 export async function reconcileSubmission(d: Deps, txid: string | null, inputs: string[]): Promise<Outcome> {
-    if (inputs.length === 0) return txid && (await outputsVisible(d, txid)) ? "landed" : "unknown";
+    if (inputs.length === 0) return txid && (await hasIndexedOutput(d.net.indexer, txid)) ? "landed" : "unknown";
     const outpoints = inputs.map((o) => ({ txid: o.split(":")[0]!, vout: Number(o.split(":")[1]) }));
     const { vtxos } = await d.net.indexer.getVtxos({ outpoints });
-    if (vtxos.length < outpoints.length) return "unknown";
+    const indexed = new Set(vtxos.map(v => v.txid + ":" + v.vout));
+    if (vtxos.length !== inputs.length || inputs.some(input => !indexed.has(input))) return "unknown";
     // arkd also lists a submission it recorded and then failed, so the inputs decide, not the tx's presence.
     if (vtxos.every((v) => !v.isSpent && !v.settledBy)) return "not-submitted";
-    if (txid && vtxos.some((v) => v.arkTxId === txid)) return (await outputsVisible(d, txid)) ? "landed" : "unknown";
+    if (txid && vtxos.some((v) => v.arkTxId === txid)) return (await hasIndexedOutput(d.net.indexer, txid)) ? "landed" : "unknown";
     return "lost";
-}
-
-/** arkd spends the inputs when it accepts a transaction but creates the outputs only when it is finalized. */
-async function outputsVisible(d: Deps, txid: string): Promise<boolean> {
-    return (await d.net.indexer.getVtxos({ outpoints: [{ txid, vout: 0 }] })).vtxos.length > 0;
 }
 
 /** Regtest-only crash injection with APM_FAULT=<phase>:<kind>[:<step>]. */
@@ -72,6 +69,7 @@ function maybeCrash(cfg: { APM_NETWORK: string }, phase: "before-submit" | "befo
 
 export class Keeper {
     private running = false;
+    private readonly boxes = new BoxScanner();
 
     readonly delegations?: Delegations;
 
@@ -140,25 +138,16 @@ export class Keeper {
         this.planLpBids(offers, nowS, held);
         this.planLpRefills(offers, nowS, held);
         await this.planOwnRedemptions(offers);
-        const boxes = await this.boxCoins();
+        const boxes = await this.boxes.scan(this.d);
         this.planRenewals(offers, nowS, boxes);
         for (const b of boxes) {
             const m = getMarket(db, b.box.market_id);
-            if (m?.vault_phase === "resolved" && b.coin.assets?.length) {
+            if (m?.vault_phase !== "resolved") continue;
+            const terms = marketTerms(m);
+            if (terms && b.coin.assets?.some(a => a.amount > 0n && (a.assetId === terms.assets.yes || a.assetId === terms.assets.no))) {
                 wf.enqueue(`autoclaim:${b.coin.txid}:${b.coin.vout}`, "autoclaim", m.id, { box: b.box.script, outpoint: `${b.coin.txid}:${b.coin.vout}` });
             }
         }
-    }
-
-    /** One indexer read for every watched box. */
-    private async boxCoins() {
-        const boxes = watchedBoxes(this.d.db);
-        if (boxes.length === 0) return [];
-        const { vtxos } = await this.d.net.indexer.getVtxos({ scripts: boxes.map((b) => b.script), spendableOnly: true });
-        return vtxos.filter((v) => !v.isSpent).map((v) => ({
-            box: boxes.find((b) => b.script === v.script)!,
-            coin: { txid: v.txid, vout: v.vout, value: v.value, assets: v.assets, expiresAt: v.expiresAt },
-        }));
     }
 
     private planMatches(offers: ReturnType<typeof openOffers>): void {
@@ -346,7 +335,7 @@ export class Keeper {
         }
     }
 
-    private planRenewals(offers: ReturnType<typeof openOffers>, nowS: number, boxes: Awaited<ReturnType<Keeper["boxCoins"]>>): void {
+    private planRenewals(offers: ReturnType<typeof openOffers>, nowS: number, boxes: Awaited<ReturnType<BoxScanner["scan"]>>): void {
         const horizon = nowS + this.d.cfg.RENEW_THRESHOLD_SECONDS;
         type Target = { kind: "vault" | "offer" | "box"; id: string; outpoint: string };
         const current: Target[] = [], legacy: Target[] = [];
@@ -404,7 +393,7 @@ export class Keeper {
                 const r = await reconcileSubmission(this.d, wf.txid, (wf.payload.inputs as string[] | undefined) ?? []);
                 this.d.log("reconciled in-flight workflow", { id: wf.id, outcome: r });
                 if (r === "unknown") return void this.d.wf.transition(wf, "submitting", { nextAt: Date.now() + backoffMs(wf.attempts), attempt: true });
-                if (r === "landed" && !MULTI_STEP.has(wf.kind)) return void this.finish(this.d.wf.transition(wf, "done", { error: null }));
+                if (r === "landed" && !MULTI_STEP.has(wf.kind)) return this.finish(wf);
                 // `lost` (another tx spent our inputs) rebuilds rather than gives up; a landed multi-step tx is
                 // recorded under its step's field so the handler resumes at the next one.
                 const step = r === "landed" ? (wf.payload.step as string | undefined) : undefined;
@@ -413,10 +402,9 @@ export class Keeper {
                     txid: null, error: r === "lost" ? "inputs spent by another transaction" : null, attempt: r === "lost",
                 });
             }
-            const txid = await this.handle(wf);
+            const result = await this.handle(wf);
             maybeCrash(this.d.cfg, "after-submit", wf.kind);
-            const latest = this.d.wf.get(wf.id)!;
-            this.finish(this.d.wf.transition(latest, "done", { txid: txid ?? latest.txid, error: null }));
+            this.finish(this.d.wf.get(wf.id)!, result);
         } catch (err) {
             const latest = this.d.wf.get(wf.id)!;
             const message = err instanceof Error ? err.message : String(err);
@@ -442,8 +430,18 @@ export class Keeper {
         this.d.wf.transition(this.d.wf.get(wf.id)!, "pending", { payload: patch, txid: null });
     }
 
-    private finish(wf: Workflow): void {
-        this.d.bus.publish("workflow", wf.marketId, { id: wf.id, kind: wf.kind, state: wf.state, txid: wf.txid });
+    private finish(wf: Workflow, result?: string | { txid: string; payout: bigint }): void {
+        const txid = typeof result === "object" ? result.txid : result ?? wf.txid;
+        const done = () => this.d.wf.transition(wf, "done", { txid, error: null });
+        if (wf.kind === "autoclaim" && txid) {
+            const box = wf.payload.box as string;
+            tx(this.d.db, () => {
+                done();
+                run(this.d.db, "UPDATE boxes SET status = 'claimed', updated_at = ? WHERE script = ? AND market_id = ?", now(), box, wf.marketId);
+            });
+            this.d.bus.publish("resolution", wf.marketId, { box, txid, payout: typeof result === "object" ? result.payout.toString() : undefined });
+        } else done();
+        this.d.bus.publish("workflow", wf.marketId, { id: wf.id, kind: wf.kind, state: "done", txid });
     }
 
     /** Ctx whose write-ahead hook records the txid and spent outpoints before anything is submitted. */
@@ -462,7 +460,7 @@ export class Keeper {
         };
     }
 
-    private async handle(wf: Workflow): Promise<string | undefined> {
+    private async handle(wf: Workflow): Promise<string | { txid: string; payout: bigint } | undefined> {
         const ctx = this.ctxFor(wf);
         const market = wf.marketId ? getMarket(this.d.db, wf.marketId) : undefined;
         const terms = market && marketTerms(market);
@@ -531,16 +529,14 @@ export class Keeper {
                 return this.renew(wf);
             case "autoclaim": {
                 const b = all<{ market_id: string; owner: string; owner_script: string }>(this.d.db, "SELECT * FROM boxes WHERE script = ?", wf.payload.box as string)[0];
-                if (!b || !terms || !market?.vault_outcome) throw new Error("box or resolved market not found");
+                if (!b || b.market_id !== wf.marketId || !terms || !market?.vault_outcome) throw new Error("box or resolved market not found");
                 const [txid, vout] = (wf.payload.outpoint as string).split(":");
                 const { vtxos } = await this.d.net.indexer.getVtxos({ outpoints: [{ txid: txid!, vout: Number(vout) }] });
-                const v = vtxos[0];
-                if (!v || v.isSpent) return undefined;
+                const v = vtxos.find(c => c.txid === txid && c.vout === Number(vout) && c.script === wf.payload.box);
+                if (!v) throw new Error("Claim box output is not visible yet");
+                if (v.isSpent || v.settledBy || v.isSwept) return undefined;
                 const owner = { owner: hex.decode(b.owner), ownerScript: hex.decode(b.owner_script) };
-                const res = await autoClaim(ctx, terms, market.vault_outcome, owner, { txid: v.txid, vout: v.vout, value: v.value, assets: v.assets });
-                run(this.d.db, "UPDATE boxes SET status = 'claimed', updated_at = ? WHERE script = ?", now(), wf.payload.box as string);
-                this.d.bus.publish("resolution", market.id, { box: wf.payload.box, payout: res.payout.toString(), txid: res.txid });
-                return res.txid;
+                return autoClaim(ctx, terms, market.vault_outcome, owner, { txid: v.txid, vout: v.vout, value: v.value, assets: v.assets });
             }
             case "lp-liquidity":
                 return this.liquidity(wf, ctx);

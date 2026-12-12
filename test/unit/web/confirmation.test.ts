@@ -1,6 +1,6 @@
 import type { VirtualCoin } from "@arkade-os/sdk";
 import { describe, expect, it } from "vitest";
-import { reconcileFill } from "../../../src/web/confirmation.js";
+import { reconcileFill } from "../../../src/core/confirmation.js";
 
 const input = { txid: "a".repeat(64), vout: 2 };
 const ours = "b".repeat(64);

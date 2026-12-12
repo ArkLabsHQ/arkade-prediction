@@ -20,7 +20,7 @@ import {
     type ConfigJson, type CreateMarketRequest, type MarketJson, type OfferJson, type Outcome, type PostOfferRequest, type RegisterBoxRequest,
 } from "../shared/api.js";
 import { api, enc } from "./api.js";
-import { hasIndexedOutput, reconcileFill } from "./confirmation.js";
+import { hasIndexedOutput, reconcileFill } from "../core/confirmation.js";
 import { planFill, type Plan } from "./fills.js";
 import { errMsg } from "./format.js";
 import type { Keystore } from "./keystore.js";

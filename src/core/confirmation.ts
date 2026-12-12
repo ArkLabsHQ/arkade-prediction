@@ -1,9 +1,9 @@
-import type { Ctx } from "../core/actions.js";
+import type { Ctx } from "./actions.js";
 
 type Index = Pick<Ctx["indexer"], "getVtxos">;
 type Outpoint = { txid: string; vout: number };
 
-// arkd can retain a virtual transaction even after rejecting it. Every wallet action creates VTXO 0.
+// arkd can retain a virtual transaction even after rejecting it. Wallet and keeper actions create output zero at finalization.
 export async function hasIndexedOutput(indexer: Index, txid: string): Promise<boolean> {
     const { vtxos } = await indexer.getVtxos({ outpoints: [{ txid, vout: 0 }] });
     return vtxos.some(v => v.txid === txid && v.vout === 0);

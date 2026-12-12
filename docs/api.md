@@ -28,6 +28,8 @@ disabled in the app), `closed`, `resolving`, `resolved`, `failed`, `hidden`. `Ma
 | POST | `/api/markets/:id/certificates` | `CertificateJson` | `{ accepted: true }` (signature checked against the market oracle key; keeper submits the resolve tx) |
 | POST | `/api/offers` | `PostOfferRequest` | `OfferJson` (server recomputes the offer script from terms and finds the funded coin) |
 | POST | `/api/offers/:id/refresh` | | `OfferJson` (re-read from indexer; call after filling or cancelling) |
+| POST | `/api/boxes` | `RegisterBoxRequest` | `BoxJson` for the reusable, owner-bound payout address |
+| GET | `/api/boxes` | `?ownerScript=<hex pkScript>` | `{ boxes: BoxJson[] }` with live deposits. A box with another deposit reports `watching` even after an earlier payout. An empty box reports `claimed` once the keeper has paid it. |
 | GET | `/api/portfolio` | `?script=<hex pkScript>` | `{ offers: OfferJson[], trades: TradeJson[] }` |
 | GET | `/api/events` | SSE, honours `Last-Event-ID` | `MarketEvent` stream (`event: <type>`); replays the log in pages, closes a stream whose client falls 1,000 events behind |
 | GET | `/api/admin/overview` | | operator view: import lag, oracle lag, workflows, liquidity, expiries |

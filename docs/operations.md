@@ -150,6 +150,12 @@ is reachable as `http://<attestor App Name>:37410` (Swarm service DNS; not yet e
 Investigate failed workflows, failed Executor watches, expiries within `RENEW_THRESHOLD_SECONDS` without confirmed
 renewal and markets past close without a certificate. Executor can continue registered work during an app outage.
 The keeper still registers new watches and expiry returns, handles matching and certificates, and triggers claims.
+
+Each payout spends a single deposit. The same address accepts later purchases without a second registration.
+Each pass checks the active addresses and up to 48 previously paid addresses in rotation. After a restart,
+the writer reconciles interrupted payouts before recording them as complete. A temporary gap in the index
+leaves the deposit eligible for retry.
+
 A pending workflow fails after 8 attempts or a permanent error. Workflows the keeper plans from current state
 (resolve, timeout, activate, renew, settle, match, cancel, auto-claim) are re-armed automatically after a cooldown that grows
 from 2 minutes to an hour, keeping their recorded progress. LP liquidity workflows are not re-planned:
