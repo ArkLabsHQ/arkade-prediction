@@ -35,7 +35,10 @@ const withResolution = process.argv.includes("--resolve");
 const interruptListing = process.argv.includes("--interrupt-listing");
 const lostListingReply = process.argv.includes("--lost-listing-reply");
 const returnUnlisted = process.argv.includes("--return-unlisted");
-assert([interruptListing, lostListingReply, returnUnlisted].filter(Boolean).length <= 1, "Choose one listing failure mode");
+const expireOrder = process.argv.includes("--expire-order");
+const cancelBid = process.argv.includes("--cancel-bid");
+assert([interruptListing, lostListingReply, returnUnlisted, expireOrder, cancelBid].filter(Boolean).length <= 1, "Choose one order journey");
+assert(!withResolution || !(expireOrder || cancelBid), "A returned order has no buyer payout to resolve");
 const browser = await chromium.launch();
 const makerContext = await browser.newContext({ viewport: { width: 1440, height: 940 }, timezoneId: "UTC", locale: "en-US" });
 const buyerContext = await browser.newContext({ viewport: { width: 390, height: 844 }, timezoneId: "UTC", locale: "en-US" });
@@ -118,15 +121,42 @@ try {
     assert.match(market.genesisTxid, /^[0-9a-f]{64}$/);
     assert.match(market.vaultTxid, /^[0-9a-f]{64}$/);
 
-    step("Post a sell order from the creator's seed share");
-    async function prepareAsk() {
+    step(cancelBid ? "Post a buy order" : "Post a sell order from the creator's seed share");
+    async function prepareOrder() {
         await maker.locator("#custom-price > summary").click();
-        await maker.getByRole("radiogroup", { name: "Order side", exact: true }).getByRole("radio", { name: "Cash out" }).check();
+        await maker.getByRole("radiogroup", { name: "Order side", exact: true }).getByRole("radio", { name: cancelBid ? "Bet" : "Cash out", exact: true }).check();
         await maker.getByRole("radiogroup", { name: "Order outcome", exact: true }).getByRole("radio", { name: outcome }).check();
         await maker.getByLabel(/^Price per share/).fill(String(price));
     }
-    await prepareAsk();
-    const post = maker.getByRole("button", { name: /^Post order: cash out 1 /i });
+    await prepareOrder();
+    const post = maker.getByRole("button", { name: cancelBid ? /^Post order: bet on 1 /i : /^Post order: cash out 1 /i });
+    const ticket = maker.locator("#custom-price");
+    const deadline = ticket.getByRole("combobox", { name: "Expires", exact: true });
+    const consent = ticket.getByRole("checkbox", { name: /even after the result is known/ });
+    await expect(ticket.locator(".order-funds dd")).toHaveText([
+        cancelBid ? sats(price) : "1 " + outcome, sats(330), sats(price + (cancelBid ? 330 : 0)),
+    ]);
+    await expect(deadline).toHaveValue("close");
+    await expect(ticket.locator("time")).toHaveAttribute("datetime", new Date(close).toISOString());
+    await deadline.selectOption("3600");
+    await expect(post).toBeDisabled();
+    await consent.check();
+    await expect(post).toBeEnabled();
+    await deadline.selectOption("none");
+    await expect(consent).not.toBeChecked();
+    await expect(post).toBeDisabled();
+    await deadline.selectOption("close");
+    await expect(consent).toHaveCount(0);
+    await expect(post).toBeEnabled();
+    if (process.env.APM_CAPTURE_DIR) {
+        for (const width of [320, 1440]) {
+            await maker.setViewportSize({ width, height: 1340 });
+            await ticket.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
+            await expect(deadline).toBeVisible();
+            assert(await maker.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Custom order overflow");
+            await ticket.screenshot({ path: process.env.APM_CAPTURE_DIR + "/order-ticket-" + width + ".png" });
+        }
+    }
     const marketOffers = () => api(`/api${marketPath}/offers`);
     const makerLog = page => page.evaluate(script => JSON.parse(localStorage.getItem("apm.log." + script) ?? "[]"), makerWallet.script);
     let funding;
@@ -167,7 +197,7 @@ try {
         assert.deepEqual(credit.assets, [{ assetId: market.terms.assets.yes, amount: 1n }]);
         step("Place a new order with the returned share");
         await maker.goto(new URL(marketPath, base).href);
-        await prepareAsk();
+        await prepareOrder();
     }
     if (interruptListing || lostListingReply) {
         const original = maker;
@@ -224,14 +254,100 @@ try {
         assert.deepEqual(forwarded, [funding]);
     } else {
         await post.click();
-        await expect(maker.getByText(/^Order posted: cash out 1 Aurora/i)).toBeVisible({ timeout: 45_000 });
+        await expect(maker.getByText(cancelBid ? /^Order posted: bet on 1 Aurora/i : /^Order posted: cash out 1 Aurora/i)).toBeVisible({ timeout: 45_000 });
     }
     const { offers: [offer] } = await api(`/api${marketPath}/offers?status=open`);
-    assert(offer && offer.terms.side === "sell");
+    assert(offer && offer.terms.side === (cancelBid ? "buy" : "sell"));
     assert.equal(offer.terms.makerScript, makerWallet.script);
     assert.equal(offer.terms.assetId, market.terms.assets.yes);
     assert.equal(offer.terms.priceSats, String(price));
+    assert.equal(offer.terms.expiresAtUnix, market.terms.closeAtUnix, "Default orders expire at market close");
 
+    if (expireOrder || cancelBid) await checkReturn({ close, offer, marketOffers, makerWallet });
+    else await tradeAndResolve({ close, market, marketPath, marketId, offer, makerWallet, funding, forwarded });
+
+    assert.deepEqual(errors, [], "Unhandled page errors");
+    console.log(`Market browser journey passed (${marketId})`);
+} catch (error) {
+    console.error(`Market browser journey failed during: ${stage}`);
+    throw error;
+} finally {
+    await browser.close();
+}
+
+async function checkReturn({ close, offer, marketOffers, makerWallet }) {
+    const indexer = new RestIndexerProvider(arkServer.href);
+    const original = { txid: offer.coin.txid, vout: offer.coin.vout };
+    const exactOutput = async (outpoint) => {
+        const { vtxos } = await indexer.getVtxos({ outpoints: [outpoint] });
+        return vtxos.find(v => v.txid === outpoint.txid && v.vout === outpoint.vout);
+    };
+    const deposit = await exactOutput(original);
+    assert(deposit && !deposit.isSpent, "An indexed, unspent offer deposit is required");
+    assert.equal(deposit.script, offer.script);
+    assert.equal(deposit.value, 330 + (cancelBid ? price : 0));
+    assert.deepEqual(deposit.assets ?? [], cancelBid ? [] : [{ assetId: offer.terms.assetId, amount: 1n }]);
+    if (cancelBid) {
+        step("Cancel the buy order before expiry");
+        await nav(maker, "Portfolio").click();
+        await panel(maker, "Open orders").getByRole("button", { name: "Cancel", exact: true }).click();
+    } else {
+        assert(close > Date.now(), "The maker must go offline before the order expires");
+        step("Close both tabs and wait for the unused order to expire");
+        await Promise.all([maker.close(), buyer.close()]);
+    }
+    await expect.poll(async () => (await marketOffers()).offers.find(o => o.id === offer.id)?.status, {
+        timeout: cancelBid ? 45_000 : close - Date.now() + 90_000, intervals: [1000, 2500],
+    }).toBe(cancelBid ? "cancelled" : "settled");
+
+    step("Verify the return to the maker with the indexer");
+    const spent = await exactOutput(original);
+    assert(spent?.isSpent && spent.arkTxId, "The original order deposit was spent by the return");
+    const credit = await exactOutput({ txid: spent.arkTxId, vout: 0 });
+    assert(credit, "The indexer records the return transaction's output");
+    assert.equal(credit.script, makerWallet.script);
+    assert.equal(credit.value, deposit.value);
+    assert.deepEqual(credit.assets, deposit.assets);
+
+    step("Check the returned order in Portfolio");
+    if (expireOrder) {
+        maker = observe(await makerContext.newPage());
+        await maker.goto(new URL("/portfolio", base).href);
+        await maker.evaluate(script => localStorage.removeItem("apm.log." + script), makerWallet.script);
+        await maker.reload();
+    }
+    const returned = panel(maker, "Returned orders").getByRole("row")
+        .filter({ has: maker.getByRole("link", { name: question, exact: true }) });
+    await expect(returned).toHaveCount(1, { timeout: 45_000 });
+    await expect(returned).toContainText(cancelBid ? "Cancelled" : "Expired");
+    await expect(returned).toContainText((cancelBid ? "Bet on " : "Cash out ") + outcome);
+    const verify = returned.getByRole("button", { name: "Verify return", exact: true });
+    if (cancelBid) {
+        const proofRequest = url => url.origin === arkServer.origin && url.pathname === "/v1/indexer/virtualTxs"
+            && url.search.includes(spent.arkTxId);
+        await maker.route(proofRequest, route => route.abort("connectionreset"));
+        await verify.click();
+        await expect(returned.getByRole("alert")).toContainText("Could not verify", { timeout: 20_000 });
+        await expect(returned.getByRole("status")).toHaveCount(0);
+        await maker.unroute(proofRequest);
+        await returned.getByRole("button", { name: "Retry verification", exact: true }).click();
+    } else await verify.click();
+    const receipt = returned.getByRole("status");
+    await expect(receipt).toContainText("Return verified", { timeout: 30_000 });
+    await expect(receipt.locator("strong")).toHaveText(sats(deposit.value) + (cancelBid ? "" : " + 1 " + outcome));
+    await expect(receipt.locator(".mono")).toHaveAttribute("title", spent.arkTxId);
+    for (const width of [320, 1440]) {
+        await maker.setViewportSize({ width, height: 900 });
+        await expect(returned).toBeVisible();
+        assert(await maker.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Returned order overflow");
+        if (process.env.APM_CAPTURE_DIR) {
+            await returned.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
+            await returned.screenshot({ path: process.env.APM_CAPTURE_DIR + (cancelBid ? "/returned-bid-" : "/returned-order-") + width + ".png" });
+        }
+    }
+}
+
+async function tradeAndResolve({ close, market, marketPath, marketId, offer, makerWallet, funding, forwarded }) {
     step("Find the market and fund an independent buyer on mobile");
     await buyer.goto(new URL("/markets", base).href);
     await buyer.getByRole("searchbox", { name: "Search", exact: true }).fill(label);
@@ -344,12 +460,4 @@ try {
             if (process.env.APM_CAPTURE_DIR) await history.screenshot({ path: process.env.APM_CAPTURE_DIR + "/payout-" + width + ".png" });
         }
     }
-
-    assert.deepEqual(errors, [], "Unhandled page errors");
-    console.log(`Market browser journey passed (${marketId})`);
-} catch (error) {
-    console.error(`Market browser journey failed during: ${stage}`);
-    throw error;
-} finally {
-    await browser.close();
 }

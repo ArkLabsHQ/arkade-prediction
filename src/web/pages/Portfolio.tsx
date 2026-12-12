@@ -7,6 +7,7 @@ import { useApp } from "../ctx.js";
 import { PageTitle, WalletGate } from "../Flow.js";
 import { reconcileOrder, returnUnlistedOrder } from "../orderListing.js";
 import { PayoutReceipts } from "../PayoutReceipts.js";
+import { ReturnedOrders } from "../ReturnedOrders.js";
 import { canTradeMarket } from "../marketStatus.js";
 import { btc, errMsg, fromUnix, n, pct, sats, short } from "../format.js";
 import { PENDING, updateLog, useLog, type LogEntry } from "../txlog.js";
@@ -268,7 +269,8 @@ function Body({ session }: { session: Session }) {
                                                     <td data-label="Status">{expiresAt && expiresAt.getTime() <= now ? "Expired · return pending"
                                                         : m && !canTradeMarket(m, now)
                                                         ? <span className="account-order-warning">Still fillable until expiry or cancellation</span>
-                                                        : "Open"}</td>
+                                                        : m && (!expiresAt || expiresAt.getTime() > Date.parse(m.closeAt))
+                                                        ? <span className="account-order-warning">Can fill after market close</span> : "Open"}</td>
                                                     <td><CancelButton o={o} label={`${label} @ ${o.terms.priceSats}`} onDone={server.reload} /></td>
                                                 </tr>
                                             );
@@ -278,6 +280,7 @@ function Body({ session }: { session: Session }) {
                             </div>
                         )}
                 </Panel>
+                {server.data && <ReturnedOrders offers={server.data.offers} markets={index} session={session} />}
                 <Panel title="Matched orders">
                     {!server.data ? (server.error ? <ErrorBox error={server.error} onRetry={server.reload} /> : <Loading what="matched orders" />)
                         : server.data.trades.length === 0 ? (

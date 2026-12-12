@@ -149,6 +149,22 @@ ul.pending li.pending-order {
 .pending-order .small strong { color: var(--warn); }
 .pending-order .mono { white-space: nowrap; }
 
+.account-returns td { overflow-wrap: anywhere; }
+.account-returns .btn { scroll-margin-block: 125px; }
+.order-credit {
+    display: grid;
+    gap: 2px;
+    padding-left: 10px;
+    border-left: 2px solid var(--bid);
+    font-variant-numeric: tabular-nums;
+    animation: payout-receipt-in .2s ease-out;
+}
+.order-credit > span:first-child { font-size: 12px; color: var(--bid); }
+.order-credit .mono { font-size: 12px; }
+@media (max-width: 760px) {
+    .account-returns td[data-label="Wallet return"] { grid-column: 1 / -1; }
+    .account-returns td[data-label="Wallet return"]::before { margin-bottom: 4px; }
+}
 .account-paid {
     display: flex;
     flex-wrap: wrap;

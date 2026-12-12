@@ -24,6 +24,14 @@ Select the bookmark beside a question on [Markets](http://127.0.0.1:41900/market
 
 Bookmarks store market IDs locally for this network and deployment. Anyone using the same browser profile can see them. You can save markets without a wallet. Restoring a wallet on another device won’t restore bookmarks.
 
+## Follow an order through expiry
+
+Open **Set your own price** on a market. The ticket shows the trade amount and refundable deposit separately. **At market close** uses the exact deadline in the funded market. Choosing a later deadline requires confirmation because someone can still fill your order after the result is known. Previously funded orders keep their original deadlines.
+
+Cancel from **Portfolio → Open orders** to get the remainder back sooner. Otherwise, when the keeper and Executor are running, they can return unfilled orders after expiry while your browser is closed. A partial fill may leave both sats and shares in the order. The return can take time after trading stops.
+
+In **Portfolio → Returned orders**, choose **Verify return**. The browser follows the funding output through renewals and partial fills, then checks the return transaction against your wallet, the remaining sats and the share balance. You can retry if the indexer is still catching up.
+
 ## Recover an interrupted order
 
 If listing stops partway through, reopen [Portfolio](http://127.0.0.1:41900/portfolio) in the same browser with the original wallet. Keep the tab open. Portfolio checks the order history and the original funding output on load and every 20 seconds. If the market still accepts the order, it can finish listing without signing or sending a second deposit. It also recognizes an order that already filled.
@@ -66,6 +74,8 @@ pnpm regtest:down
 Run the browser tests with the app up. With at least one listed market, `pnpm test:saved` checks bookmarks, search, separate browser profiles, storage failures and updates between tabs without funding a wallet.
 
 `pnpm test:markets` creates two independent test wallets, funds a custom market, posts a sell order, saves the market before wallet setup, buys the share on mobile and checks both portfolios. Add `--resolve` to wait for the real five-to-seven-minute deadline, sign the result and verify the offline buyer’s payout with the indexer, then reopen Portfolio and check its receipt without the local activity log. The test wallets are disposable. Run `pnpm regtest:up` before repeating the journey to refill the local faucet if needed.
+
+Run `pnpm test:markets --expire-order` to leave a sell order open with both wallets offline through the real market deadline. The test checks the returned sats and share against the indexer and the Portfolio receipt. Use `pnpm test:markets --cancel-bid` to cancel a buy order and check that verification recovers from an interrupted indexer request.
 
 Use `pnpm test:markets --interrupt-listing` or `--lost-listing-reply` to interrupt the maker before or after the server accepts the listing. Both check that the original order is listed exactly once after reopening Portfolio. The `--return-unlisted` variant simulates a refusal after funding, verifies the actual regtest return and sells the returned share.
 

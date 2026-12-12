@@ -12,6 +12,7 @@ import { fillable, planFill, type Plan } from "../fills.js";
 import { WalletGate } from "../Flow.js";
 import { count, fromUnix, n, pct, sats, short, when } from "../format.js";
 import { canTradeMarket } from "../marketStatus.js";
+import { ORDER_EXPIRIES, orderExpiry } from "../orderExpiry.js";
 import { ActionStatus, ErrorBox, Link, Loading, Panel, Time, Txid, outcomeName, useAction, useAsync } from "../ui.js";
 import { verifiedTerms } from "../verify.js";
 import "../trading.css";
@@ -74,7 +75,7 @@ export function TradePanels({ m, offers, offersError, retryOffers, trading, now,
             <Ticket {...live} offers={offers} offersError={offersError} retryOffers={retryOffers}
                 choice={choice} onChoice={onChoice} onCustomPrice={customPrice} trading={trading} now={now} />
             <Position {...live} />
-            <MyOrders {...live} offers={offers} trading={trading} />
+            <MyOrders {...live} offers={offers} trading={trading} now={now} />
             {trading && <OrderForm key={orderSeed ? `${orderSeed.side}:${orderSeed.outcome}` : "order"} {...live}
                 initialChoice={orderSeed ?? choice} disclosureRef={orderPanel} />}
             {unsettled && <Sets {...live} trading={trading} />}
@@ -417,16 +418,6 @@ function Sets({ m, chain, session, onChanged, trading }: Live & { trading: boole
     );
 }
 
-const EXPIRY = [["none", "About 5 years"], ["3600", "1 hour"], ["86400", "1 day"], ["604800", "7 days"], ["custom", "Custom"]] as const;
-const randomInt = (max: number) => crypto.getRandomValues(new Uint32Array(1))[0]! % max;
-
-/** Identical terms share one offer script and the server keeps one live offer per script, so expiries get jitter. */
-function expiryUnix(choice: string, customUnix: number): bigint {
-    const now = Math.floor(Date.now() / 1000);
-    if (choice === "none") return BigInt(now + 5 * 365 * 86400 + randomInt(86400));
-    return BigInt((choice === "custom" ? customUnix : now + Number(choice)) + randomInt(60));
-}
-
 function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef }: Live & {
     initialChoice: TradeChoice;
     disclosureRef: Ref<HTMLDetailsElement>;
@@ -438,7 +429,8 @@ function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef 
     const [priceText, setPrice] = useState("");
     const [sizeText, setSize] = useState("1");
     const [minText, setMin] = useState("");
-    const [expiry, setExpiry] = useState<string>("none");
+    const [expiry, setExpiry] = useState("close");
+    const [allowLate, setAllowLate] = useState(false);
     const [custom, setCustom] = useState("");
     const act = useAction();
     const price = count(priceText);
@@ -447,7 +439,8 @@ function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef 
     const minFill = minText ? count(minText) : autoMin;
     const label = m.outcomes[outcome === "yes" ? 0 : 1];
     const held = holdings?.assets.get(assetOf(m, outcome)) ?? 0n;
-    const customUnix = custom ? Math.floor(new Date(custom).getTime() / 1000) : NaN;
+    const deadline = orderExpiry(expiry, m.terms!.closeAtUnix, custom, Date.now());
+    const lateNotice = "Confirm that your order can still fill after market close.";
     const quote = m.book[outcome];
 
     let blocker: string | null = null;
@@ -457,19 +450,24 @@ function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef 
     else if (offerTooSmall({ priceSats: price, minFill }, size)) {
         blocker = size * price < MIN_BET_SATS ? `Minimum order is ${sats(MIN_BET_SATS)}`
             : `Smallest partial fill must be worth at least ${sats(MIN_BET_SATS)}: ${n(minFillFor(price))} shares at this price`;
-    } else if (expiry === "custom" && !(customUnix > Date.now() / 1000 + 60)) blocker = "Pick an expiry at least a minute ahead";
+    } else if (deadline.error) blocker = deadline.error;
+    else if (deadline.afterClose && !allowLate) blocker = lateNotice;
     else if (side === "buy" && holdings && holdings.plainSats < size * price + 2n * CARRIER_SATS) {
         blocker = `You need ${sats(size * price + 2n * CARRIER_SATS)}, including the order deposit and wallet change`;
     } else if (!holdings) blocker = "Checking your wallet balance…";
-    else if (side === "sell" && held < size) blocker = `You only have ${n(held)} ${label} shares`;
+    else if (side === "sell" && held < size) blocker = `You only have ${n(held)} ${label} ${held === 1n ? "share" : "shares"}`;
     const crosses = !!price && (side === "buy" ? !!quote.ask && price >= BigInt(quote.ask) : !!quote.bid && price <= BigInt(quote.bid));
 
     const submit = () => act.run(async (step) => {
         step(VERIFYING);
         const terms = await verifiedTerms(chain, config, m);
         await requireTrading(m);
+        const checked = orderExpiry(expiry, terms.closeAt.toString(), custom, Date.now());
+        if (checked.error) throw new Error(checked.error);
+        if (checked.afterClose && !allowLate) throw new Error(lateNotice);
         step("Placing your order");
-        const r = await postOrder(chain, session, config, m, terms, { side, outcome, price: price!, size: size!, minFill: minFill!, expiresAt: expiryUnix(expiry, customUnix) });
+        const r = await postOrder(chain, session, config, m, terms, { side, outcome, price: price!, size: size!, minFill: minFill!, expiresAt: checked.expiresAt });
+        setAllowLate(false);
         void refreshHoldings();
         onChanged();
         if (r.registerError) throw new Error(`Your order is funded (tx ${short(r.txid)}) but the listing is unconfirmed. Open Portfolio to check the original order. ${r.registerError}`);
@@ -478,7 +476,7 @@ function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef 
 
     return (
         <TradeDisclosure id="custom-price" title="Set your own price" elementRef={disclosureRef}>
-            <p className="muted small">Post a price for someone else to accept. Orders can still fill after the market closes. Cancel anything you no longer want filled.</p>
+            <p className="muted small">Choose a price and a deadline. You can cancel any unfilled amount from Portfolio.</p>
             <Seg name="Order side" value={side} options={[["buy", "Bet"], ["sell", "Cash out"]] as const} onChange={(v) => setSide(v)} />
             <Seg name="Order outcome" value={outcome} options={outcomeOptions(m)} onChange={(v) => setOutcome(v)} />
             <div className="row2">
@@ -495,30 +493,59 @@ function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef 
             <div className="row2">
                 <label className="field">
                     <span>Smallest partial fill (shares)</span>
-                    <input inputMode="numeric" autoComplete="off" value={minText} onChange={(e) => setMin(e.target.value)} placeholder={autoMin ? `${n(autoMin)} (${sats(MIN_BET_SATS)})` : ""} />
+                    <input inputMode="numeric" autoComplete="off" value={minText} onChange={(e) => setMin(e.target.value)} placeholder={autoMin && price ? `${n(autoMin)} (${sats(autoMin * price)})` : ""} />
                 </label>
                 <label className="field">
                     <span>Expires</span>
-                    <select value={expiry} onChange={(e) => setExpiry(e.target.value)}>
-                        {EXPIRY.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    <select value={expiry} onChange={(e) => { setExpiry(e.target.value); setAllowLate(false); }}>
+                        {ORDER_EXPIRIES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                     </select>
                 </label>
             </div>
             {expiry === "custom" && (
                 <label className="field">
                     <span>Expires at (local time)</span>
-                    <input type="datetime-local" value={custom} onChange={(e) => setCustom(e.target.value)} />
+                    <input type="datetime-local" value={custom} onChange={(e) => { setCustom(e.target.value); setAllowLate(false); }} />
                 </label>
             )}
+            {!deadline.error && (
+                <div key={expiry} className="order-deadline" data-late={deadline.afterClose}>
+                    <div>
+                        <strong>{deadline.afterClose ? "Expires after close" : "Order expires"}</strong>
+                        <time dateTime={fromUnix(deadline.expiresAt).toISOString()}>{when(fromUnix(deadline.expiresAt))}</time>
+                    </div>
+                    {deadline.afterClose && (
+                        <label className="check">
+                            <input type="checkbox" checked={allowLate} onChange={e => setAllowLate(e.target.checked)} />
+                            I accept that this order can fill even after the result is known. Trading closes {when(m.closeAt)}.
+                        </label>
+                    )}
+                    <div>
+                        <strong>{config.autoClaim ? "Automatic return" : "Return after expiry"}</strong>
+                        <p>{config.autoClaim
+                            ? "Remaining sats and shares return to this wallet after expiry, even while you’re offline."
+                            : "Cancel from Portfolio to return any remaining sats and shares to your wallet."}</p>
+                    </div>
+                </div>
+            )}
             {price && size ? (
-                <p className="muted small">
-                    {side === "buy"
-                        ? `Sets aside ${sats(size * price + CARRIER_SATS)} now (your order plus ${CARRIER_SATS} sats held with it). Shares you get wait in the order until it fills completely or you cancel it.`
-                        : `Sets aside ${n(size)} ${label} shares and ${CARRIER_SATS} sats. Your cash collects in the order and is paid out on the last fill or when you cancel.`}
-                </p>
+                <div className="order-funds">
+                    <dl className="trade-totals">
+                        <div>
+                            <dt>{side === "buy" ? "Order budget" : "Shares set aside"}</dt>
+                            <dd>{side === "buy" ? sats(size * price) : n(size) + " " + label}</dd>
+                        </div>
+                        <div><dt>Refundable deposit</dt><dd>{sats(CARRIER_SATS)}</dd></div>
+                        <div className="trade-total">
+                            <dt>{side === "buy" ? "Total set aside" : "Proceeds if fully sold"}</dt>
+                            <dd>{sats(size * price + (side === "buy" ? CARRIER_SATS : 0n))}</dd>
+                        </div>
+                    </dl>
+                    <p className="trade-caption">{side === "buy" ? "Purchased shares" : "Sale proceeds"} stay in the order until the last fill, cancellation or expiry.</p>
+                </div>
             ) : null}
             {crosses && <p className="notice warn">A current offer is already at this price or better. Use the trade ticket above for an immediate fill.</p>}
-            {blocker && <p className="hint">{blocker}</p>}
+            {blocker && blocker !== lateNotice && <p className="hint">{blocker}</p>}
             <button type="button" className="btn primary wide" disabled={!!blocker || act.busy} onClick={() => void submit()}>
                 {price && size ? `Post order: ${side === "buy" ? "bet on" : "cash out"} ${n(size)} ${label} at ${n(price)} sats` : "Post order"}
             </button>
@@ -527,23 +554,25 @@ function OrderForm({ m, chain, session, onChanged, initialChoice, disclosureRef 
     );
 }
 
-function MyOrders({ m, onChanged, session, offers, trading }: Live & { offers?: OfferJson[]; trading: boolean }) {
+function MyOrders({ m, onChanged, session, offers, trading, now }: Live & { offers?: OfferJson[]; trading: boolean; now: number }) {
     const mine = offers?.filter((o) => o.terms.makerScript === session.script && o.status === "open") ?? [];
     if (!mine.length) return null;
     return (
         <Panel title={`Open orders (${mine.length})`} className="trade-surface trade-orders">
-            {!trading && (
-                <p className="notice warn">Open orders can still fill until you cancel them or they expire. Cancel any order you no longer want filled.</p>
-            )}
             <ul>
                 {mine.map((o) => {
                     const label = `${o.terms.side === "buy" ? "Bet on" : "Cash out"} ${m.outcomes[o.outcome === "yes" ? 0 : 1]}`;
+                    const expiry = o.terms.expiresAtUnix === "0" ? null : fromUnix(o.terms.expiresAtUnix);
+                    const expired = expiry && expiry.getTime() <= now;
                     return (
                         <li key={o.id}>
                             <div>
                                 <strong>{label}</strong>
-                                <p>{n(o.remaining)} shares left at {sats(o.terms.priceSats)} each</p>
-                                <p>{o.terms.expiresAtUnix === "0" ? "No expiry" : <>Expires <Time t={fromUnix(o.terms.expiresAtUnix)} /></>}</p>
+                                <p>{n(o.remaining)} {o.remaining === "1" ? "share" : "shares"} left at {sats(o.terms.priceSats)} each</p>
+                                <p>{expired ? "Expired · return pending" : expiry ? <>Expires <Time t={expiry} now={now} /></> : "No expiry"}</p>
+                                {!expired && (!trading || !expiry || expiry.getTime() > Date.parse(m.closeAt)) && (
+                                    <p className="account-order-warning">{trading ? "Can fill after market close" : "Still fillable until expiry or cancellation"}</p>
+                                )}
                             </div>
                             <CancelButton o={o} label={`${label} @ ${o.terms.priceSats}`} onDone={onChanged} />
                         </li>

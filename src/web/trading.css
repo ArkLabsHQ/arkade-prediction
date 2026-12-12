@@ -213,9 +213,51 @@
 .trade-payout > div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 8px; }
 .trade-payout > div strong { font-size: 20px; font-weight: 750; font-variant-numeric: tabular-nums; }
 .trade-payout .btn { margin-top: 3px; }
+.order-deadline {
+    --rail: var(--trade-purple);
+    padding: 11px 12px;
+    background: var(--bg);
+    border-radius: 7px;
+    font-size: 13px;
+    animation: trade-appear .2s var(--ease) both;
+}
+.order-deadline[data-late="true"] { --rail: var(--warn); }
+.order-deadline > div { position: relative; display: grid; padding-left: 20px; gap: 2px; }
+.order-deadline > div::before {
+    content: "";
+    position: absolute;
+    top: 5px;
+    left: 1px;
+    width: 7px;
+    height: 7px;
+    background: var(--rail);
+    transform: rotate(45deg);
+}
+.order-deadline > div:first-child { padding-bottom: 12px; }
+.order-deadline > div:first-child::after {
+    content: "";
+    position: absolute;
+    top: 16px;
+    bottom: -1px;
+    left: 4px;
+    border-left: 1px dashed var(--line-2);
+}
+.order-deadline p, .order-deadline time { color: var(--fg-2); }
+.order-deadline .check { font-size: 13px; padding: 0 0 12px; color: var(--warn); }
+.order-deadline[data-late="true"] > div:first-child strong { color: var(--warn); }
+#custom-price .row2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#custom-price { scroll-margin-top: 120px; }
+.order-funds { display: grid; gap: 7px; }
+.order-funds dd { overflow-wrap: anywhere; min-width: 0; }
+.order-funds dt { flex-shrink: 0; max-width: 65%; }
+#custom-price .row2 select { font-size: 14px; }
+@media (max-width: 440px) {
+    #custom-price .row2 { grid-template-columns: minmax(0, 1fr); }
+}
 .trade-orders ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .trade-orders li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; border: 1px solid var(--line-2); border-radius: 6px; padding: 9px; }
 .trade-orders li p { color: var(--fg-2); font-size: 12px; }
+.trade-orders li .account-order-warning { color: var(--warn); }
 .trade-orders .action-status { grid-column: 1 / -1; }
 
 @keyframes trade-appear {
@@ -235,5 +277,5 @@
 }
 @media (prefers-reduced-motion: reduce) {
     .market-detail .market-quote-button, .market-detail .trade-outcome, .market-detail .trade-action, .market-quote-meter > span { transition: none; }
-    .trade-disclosure[open] .trade-disclosure-body, .trade-surface .action-status .ok { animation: none; }
+    .trade-disclosure[open] .trade-disclosure-body, .trade-surface .action-status .ok, .order-deadline { animation: none; }
 }

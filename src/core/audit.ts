@@ -23,7 +23,7 @@ async function fetchTx(indexer: AuditSource["indexer"], txid: string): Promise<T
     return tx;
 }
 
-function packetOf(tx: Transaction): asset.Packet | undefined {
+export function packetOf(tx: Transaction): asset.Packet | undefined {
     try {
         return Extension.fromTx(tx).getPackets().find((p) => p.type() === asset.Packet.PACKET_TYPE) as asset.Packet | undefined;
     } catch {

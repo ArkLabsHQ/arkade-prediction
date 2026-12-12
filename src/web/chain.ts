@@ -299,7 +299,7 @@ export async function postOrder(chain: Chain, s: Session, config: ConfigJson, m:
     const label = `${o.side === "buy" ? "Bid" : "Ask"} ${o.size} ${m.outcomes[o.outcome === "yes" ? 0 : 1]} @ ${o.price}`;
     const contract = offerContract(chain.ark, terms);
     if ((await spendableCoins(chain.ctx, contract.pkScript)).length) {
-        throw new Error("An order with these terms is already funded. Check Portfolio before placing another.");
+        throw new Error("An order with these terms is already funded. Check Portfolio or choose a different price or expiry.");
     }
     const r = await logged(chain, s, {
         kind: "post", label, marketId: m.id, outcome: o.outcome, qty: String(o.size), sats: o.side === "buy" ? String(o.size * o.price) : undefined,
