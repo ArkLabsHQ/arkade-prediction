@@ -3,6 +3,7 @@ import type { CertificateJson, MarketJson, OfferJson, OraclePolicy, Outcome, Sou
 import { api, enc, useLive } from "../api.js";
 import { useApp } from "../ctx.js";
 import { loadRound, PRICE, ticketKey } from "../demoRound.js";
+import { SaveMarket, useSavedMarkets } from "../SavedMarkets.js";
 import { Racer } from "../SprintTrack.js";
 import { fillable } from "../fills.js";
 import { MarketPayout, MarketTimeline } from "../MarketTimeline.js";
@@ -21,6 +22,7 @@ const POLICY: Record<OraclePolicy, string> = {
 
 export function MarketPage({ id }: { id: string }) {
     const { config, session } = useApp();
+    const bookmarks = useSavedMarkets(config);
     const tradePanel = useRef<HTMLElement>(null);
     const search = useSearch();
     const params = new URLSearchParams(search);
@@ -73,8 +75,10 @@ export function MarketPage({ id }: { id: string }) {
                     <span className={`src p-${m.source?.provider ?? "custom"}`}>{providerName(m) ? `${providerName(m)} mirror` : "Custom market"}</span>
                     {m.oracle.policy === "dev-oracle" && <span className="badge dev">dev oracle</span>}
                     {isReplay(m) && <span className="badge dev">historical replay</span>}
+                    <SaveMarket market={m} saved={bookmarks} />
                     {trading && <button className="btn small market-jump" type="button" onClick={focusTicket}>Open trade ticket</button>}
                 </div>
+                {bookmarks.error && <p className="notice warn" role="alert">{bookmarks.error}</p>}
                 {reason && <p className="notice danger">{reason}</p>}
                 {!!market.error && (
                     <div className="notice warn" role="status">

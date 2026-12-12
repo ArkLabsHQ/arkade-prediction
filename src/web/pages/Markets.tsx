@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { MarketJson } from "../../shared/api.js";
 import { SECTIONS, type Section } from "../../shared/sections.js";
 import { api, enc, useLive } from "../api.js";
 import { useApp } from "../ctx.js";
-import { isTest, n, pct, providerName, refPct, safeHref, sectionFor, unavailableReason, when } from "../format.js";
+import { isTest, n, pct, providerName, refPct, safeHref, sectionFor, short, unavailableReason, when } from "../format.js";
 import { ErrorBox, Link, PixBar, Time, replaceSearch, useNow, useSearch } from "../ui.js";
 
+import { Bookmark, SaveMarket, useSavedMarkets } from "../SavedMarkets.js";
 import { MarketSkyline } from "../MarketSkyline.js";
 import { boardPrice, compareMarkets, liveWindow, marketView } from "../board.js";
 import { canTradeMarket, marketPayout, marketTimelineState } from "../marketStatus.js";
@@ -27,6 +28,9 @@ const isSprint = (m: MarketJson) => m.category === "Demo" && m.oracle.policy ===
 export function Markets() {
     const { config } = useApp();
     const query = new URLSearchParams(useSearch());
+    const saved = useSavedMarkets(config);
+    const savedOnly = query.get("saved") === "1";
+    const savedFilter = useRef<HTMLButtonElement>(null);
     const view = VIEWS.find(([id]) => id === query.get("v"))?.[0] ?? "all";
     const quick = QUICK.find(([k]) => k === query.get("f"))?.[0] ?? null;
     const section = SECTIONS.find((s) => s === query.get("s")) ?? null;
@@ -77,7 +81,10 @@ export function Markets() {
 
     const needle = q.trim().toLowerCase();
     const listed = (all ?? []).filter(m => m.status !== "hidden");
-    const searched = listed.filter(m => !needle ||
+    const available = savedOnly ? listed.filter(m => saved.ids.has(m.id)) : listed;
+    const unlisted = new Set(savedOnly && all ? saved.ids : []);
+    if (unlisted.size) for (const m of available) unlisted.delete(m.id);
+    const searched = available.filter(m => !needle ||
         [m.question, m.category, m.source?.event?.title, providerName(m), sectionFor(m), ...m.outcomes].some(t => t?.toLowerCase().includes(needle)));
     const base = searched.filter(m => view === "all" || marketView(m, now) === view);
     const quickOk = (m: MarketJson) => !quick || QUICK_TEST[quick](m, now);
@@ -86,12 +93,14 @@ export function Markets() {
     const inSection = base.filter(m => !section || sectionFor(m) === section);
     const shown = inSection.filter(quickOk).sort((a, b) => compareMarkets(a, b, now));
     const sprints = shown.filter(m => isSprint(m) && marketView(m, now) === "results");
-    const archive = new Set(sprints.slice(1));
+    const archive = new Set(savedOnly ? [] : sprints.slice(1));
     const visible = shown.filter(m => !archive.has(m));
     const open = listed.filter(m => canTradeMarket(m, now));
     const volume = listed.reduce((total, m) => total + BigInt(m.stats.volumeSats), 0n);
     const locked = listed.reduce((total, m) => total + BigInt(m.stats.collateralSats), 0n);
     const filtered = !!(needle || quick || section || view !== "all");
+    const emptySaved = savedOnly && saved.ids.size === 0;
+    const clearFilters = () => replaceSearch(savedOnly ? "/markets?saved=1" : "/markets");
     const demo = !config.admin && !!config.demoOracleKey && config.devFaucet && config.network === "regtest";
     return (
         <div className="stack board">
@@ -114,9 +123,13 @@ export function Markets() {
             </dl>
             <form className="toolbar board-bar" role="search" onSubmit={e => e.preventDefault()}>
                 <div className="board-views" role="group" aria-label="Market status">
-                    {VIEWS.map(([v,l]) => <button key={v} type="button" className="tab" aria-pressed={view === v}
-                        onClick={() => setParam("v", v === "all" ? null : v)}>{l}</button>)}
+                    {VIEWS.map(([v,l]) => <button key={v} type="button" className="tab" aria-label={l} aria-pressed={view === v}
+                        onClick={() => setParam("v", v === "all" ? null : v)}>{v === "all" ? <span>All<span className="all-label"> markets</span></span> : l}</button>)}
                 </div>
+                <button type="button" className="tab saved-filter" ref={savedFilter} aria-pressed={savedOnly}
+                    aria-label="Saved markets" title="Saved markets in this browser" onClick={() => setParam("saved", savedOnly ? null : "1")}>
+                    <Bookmark /><span className="saved-label">Saved</span>{saved.ids.size > 0 && <span className="count">{n(saved.ids.size)}</span>}
+                </button>
                 <label className="search"><span className="sr-only">Search</span>
                     <input type="search" maxLength={100} value={q} onChange={e => setParam("q", e.target.value)} placeholder="Search markets" />
                 </label>
@@ -137,19 +150,44 @@ export function Markets() {
                     ))}
                 </div>
             </nav>}
+            {saved.error && <p className="notice warn" role="alert">{saved.error}</p>}
+            {savedOnly && all && !emptySaved && <p className="saved-summary" role="status">
+                {filtered ? `Showing ${n(shown.length)} of ${n(saved.ids.size)} saved markets`
+                    : n(saved.ids.size) + (saved.ids.size === 1 ? " market" : " markets") + " saved in this browser"}
+                {filtered && shown.length > 0 && <button className="linklike" type="button" onClick={clearFilters}>Clear filters</button>}
+            </p>}
             {error ? <ErrorBox error={error} onRetry={() => void load()} /> : null}
-            {!all ? (error ? null : <div className="grid">{[0, 1, 2, 3, 4, 5].map((k) => <div key={k} className="skeleton" />)}</div>) : shown.length === 0 ? (
+            {!all && !error && <div className="grid">{[0, 1, 2, 3, 4, 5].map(k => <div key={k} className="skeleton" />)}</div>}
+            {all && emptySaved && (
                 <section className="board-empty">
-                    <h2>{filtered ? "No matching markets" : "No markets yet"}</h2>
-                    <p>{filtered ? "Try another search or clear the filters to see all markets." : "Create the first market and choose how the result will be decided."}</p>
-                    {filtered ? <button type="button" className="btn" onClick={() => replaceSearch("/markets")}>Clear filters</button>
-                        : <Link className="btn" to="/create">Create a market</Link>}
-                </section>
-            ) : (
-                <section className="grid" aria-label="Market listings">
-                    {visible.map((m, i) => <Card key={m.id} m={m} now={now} i={i} />)}
+                    <Bookmark />
+                    <h2>{saved.error ? "Couldn’t load saved markets" : "No saved markets yet"}</h2>
+                    <p>Select the bookmark on a market to follow it in this browser. You don’t need a wallet.</p>
+                    <button type="button" className="btn" onClick={() => replaceSearch("/markets")}>Browse markets</button>
                 </section>
             )}
+            {all && !emptySaved && shown.length === 0 && (filtered || !savedOnly) && (
+                <section className="board-empty">
+                    <h2>{filtered ? "No matching markets" : "No markets yet"}</h2>
+                    <p>{filtered ? "Try another search or clear the filters." : "Create the first market and choose how the result will be decided."}</p>
+                    {filtered ? <button type="button" className="btn" onClick={clearFilters}>Clear filters</button>
+                        : <Link className="btn" to="/create">Create a market</Link>}
+                </section>
+            )}
+            {visible.length > 0 && (
+                <section className="grid" aria-label="Market listings">
+                    {visible.map((m, i) => <Card key={m.id} m={m} now={now} i={i} saved={saved} savedOnly={savedOnly}
+                        onRemove={() => savedFilter.current?.focus()} />)}
+                </section>
+            )}
+            {unlisted.size > 0 && <section className="saved-unlisted">
+                <h2>Outside the current listings</h2>
+                <p>These markets may be older or unavailable. Try opening one directly.</p>
+                {[...unlisted].map(id => <div key={id}>
+                    <Link to={"/markets/" + id}>Market {short(id)}</Link>
+                    <button type="button" className="btn small" onClick={() => saved.setSaved(id, false)}>Remove</button>
+                </div>)}
+            </section>}
             {archive.size > 0 && <details className="board-archive">
                 <summary>Earlier sprint results <span className="count">{archive.size}</span></summary>
                 {sprints.slice(1).map(m => <Link key={m.id} to={"/markets/" + enc(m.id)}>
@@ -162,7 +200,9 @@ export function Markets() {
     );
 }
 
-function Card({ m, now, i }: { m: MarketJson; now: number; i: number }) {
+function Card({ m, now, i, saved, savedOnly, onRemove }: {
+    m: MarketJson; now: number; i: number; saved: ReturnType<typeof useSavedMarkets>; savedOnly: boolean; onRemove(): void;
+}) {
     const reason = unavailableReason(m);
     const prices = [boardPrice(m, 0), boardPrice(m, 1)] as const;
     const tradable = canTradeMarket(m, now);
@@ -172,6 +212,7 @@ function Card({ m, now, i }: { m: MarketJson; now: number; i: number }) {
     const img = safeHref(m.source?.image)?.startsWith("https://") ? m.source!.image! : undefined;
     const live = liveWindow(m, now);
     const closeIn = Date.parse(m.closeAt) - now;
+    const closed = status.step === "result" || status.step === "payouts";
     const provider = providerName(m);
     return (
         <article className="card" style={{ ["--i" as string]: Math.min(i, 12) }}>
@@ -179,16 +220,19 @@ function Card({ m, now, i }: { m: MarketJson; now: number; i: number }) {
                 <span className="sect-chip">{isSprint(m) ? "Sprint" : sectionFor(m)}</span>
                 <span className={`src p-${m.source?.provider ?? "custom"}`}>{provider ?? "Custom"}</span>
                 {tradable ? <span className="live-tag">{live ? "Live" : "Open"}</span> : <span className="badge">{result ? "Resolved" : status.title}</span>}
-                <span className={`cd${m.status === "open" && closeIn > 0 && closeIn < 3_600_000 ? " soon" : ""}`}>
-                    {result && closeIn > 0 ? "Closed early" : closeIn > 0 ? <>{live ? "Ends" : "Closes"} <Time t={m.closeAt} now={now} /></> : <>Closed <Time t={m.closeAt} now={now} /></>}
-                </span>
+                {Number.isFinite(closeIn) && <span className={`cd${tradable && closeIn < 3_600_000 ? " soon" : ""}`}>
+                    {closeIn <= 0 ? <>Closed <Time t={m.closeAt} now={now} /></> : closed ? "Closed"
+                        : <>{live ? "Ends" : "Closes"} <Time t={m.closeAt} now={now} /></>}
+                </span>}
             </div>
             <div className="card-top">
                 {img && <img className="thumb" src={img} alt="" loading="lazy" referrerPolicy="no-referrer" />}
                 <div className="qwrap">
                     {m.source?.event && m.source.event.title !== m.question && <div className="event">{m.source.event.title}</div>}
                     <Link to={href} className="q">{m.question}</Link>
+                    {savedOnly && isSprint(m) && Number.isFinite(closeIn) && <time className="saved-round" dateTime={m.closeAt}>{when(m.closeAt)}</time>}
                 </div>
+                <SaveMarket market={m} saved={saved} compact onRemove={savedOnly ? onRemove : undefined} />
             </div>
             {(isTest(m) || m.oracle.policy === "dev-oracle") && (
                 <div className="tags">

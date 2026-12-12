@@ -130,6 +130,10 @@ try {
     step("Find the market and fund an independent buyer on mobile");
     await buyer.goto(new URL("/markets", base).href);
     await buyer.getByRole("searchbox", { name: "Search", exact: true }).fill(label);
+    const bookmark = buyer.getByRole("button", { name: "Save market " + question, exact: true });
+    await bookmark.click();
+    await expect(bookmark).toHaveAttribute("aria-pressed", "true");
+    await buyer.getByRole("button", { name: "Saved markets", exact: true }).click();
     const filtered = buyer.url();
     const card = buyer.getByRole("link", { name: question, exact: true });
     await card.click();
@@ -139,6 +143,7 @@ try {
     await expect(buyer.getByRole("searchbox", { name: "Search", exact: true })).toHaveValue(label);
     await card.click();
     const buyerWallet = await makeWallet(buyer, marketPath);
+    await expect(bookmark).toHaveAttribute("aria-pressed", "true");
     assert.notEqual(buyerWallet.address, makerWallet.address);
 
     step("Buy the share and verify automatic payout in Portfolio");
@@ -206,7 +211,12 @@ try {
                 .map(coin => [coin.script, coin.value, coin.assets ?? []]);
         }, { timeout: 60_000 }).toEqual([[buyerWallet.script, unit + deposit, []]]);
         buyer = observe(await buyerContext.newPage());
-        await buyer.goto(new URL("/portfolio", base).href);
+        step("Find the saved market under Results after the buyer comes back online");
+        await buyer.goto(new URL("/markets?saved=1&v=results", base).href);
+        const result = buyer.locator("article.card").filter({ has: buyer.getByRole("link", { name: question, exact: true }) });
+        await expect(result.locator(".board-payout .yes")).toContainText(outcome);
+        await expect(result.locator(".board-payout .yes strong")).toHaveText(sats(unit));
+        await nav(buyer, "Portfolio").click();
         await exactBalance(buyer, buyerWallet.amount - price + unit);
         step("Verify the actual payout from the indexer without the buyer's local trade log");
         await buyer.evaluate(script => localStorage.removeItem("apm.log." + script), buyerWallet.script);

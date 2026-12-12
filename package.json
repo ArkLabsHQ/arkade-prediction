@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run test/unit",
     "test:browser": "node scripts/browser-demo.mjs",
+    "test:saved": "node scripts/browser-saved.mjs",
     "test:markets": "node scripts/browser-markets.mjs",
     "test:browser:renewal": "node --import tsx scripts/browser-demo.mjs --renew",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
